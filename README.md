@@ -1,2 +1,145 @@
 # OperetTUI
-A TUI for OpenVPN 3 command line tool
+
+A terminal user interface (TUI) and headless CLI for managing [OpenVPN 3 Linux](https://github.com/OpenVPN/openvpn3-linux) configurations and VPN sessions, built in Rust with [Ratatui](https://ratatui.rs/) and [Tokio](https://tokio.rs/), plus a native [Omarchy Shell](https://omarchy.org/) toolbar widget.
+
+> See [docs/PLAN.md](docs/PLAN.md) for the cross-platform roadmap covering macOS & Windows (**OpenVPN Connect v3** + **OpenVPN Community `--management` fallback**).
+
+## Features
+
+- **Configuration Profiles**: Lists imported OpenVPN 3 profiles (`openvpn3 configs-list --json`), highlights profiles with active sessions, and shows DCO status, validity, use count, and last-used timestamps.
+- **Active Sessions**: Monitors live sessions (`openvpn3 sessions-list`) with normalized state badges (`Connected`, `Paused`, `Connecting`, `AuthRequired`, `Disconnected`, `Error`), tunnel devices, and remote endpoints.
+- **Session Control**: Start sessions in the background (`--background`), toggle pause/resume, and restart or disconnect sessions with confirmation prompts.
+- **Live Statistics & Throughput**: Polls `openvpn3 session-stats --json` and computes per-second tunnel RX/TX rates alongside packet counts, wire bytes, reconnects, and keepalive timeouts.
+- **Streaming Session Logs**: Tails `openvpn3 log` for the selected session with level-based coloring, auto-follow toggle, scrollback history (up to 2,000 lines), and clean child process termination on exit or session switch.
+- **Headless CLI Subcommands**: Script- and widget-friendly JSON/text interface (`status`, `connect`, `disconnect`, `pause`, `resume`, `restart`).
+- **Omarchy Shell Bar Widget**: Top/side bar status indicator, quick-toggle, session controls, profile switcher, and one-click OperetTUI launcher in `extensions/omarchy-shell/`.
+
+## Prerequisites
+
+- **Linux** with `openvpn3` CLI (`openvpn3-linux`) installed and running D-Bus services (`net.openvpn.v3.*`).
+- **Rust toolchain** `1.88+` (Edition 2024).
+
+## Build & Run
+
+```bash
+cargo build --release
+cargo run --
+```
+
+### CLI Options & Subcommands
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--openvpn3-bin <PATH>` | `OPENVPN3_BIN` | `openvpn3` | Path or executable name of the `openvpn3` CLI |
+| `--refresh-ms <MS>` | — | `2000` | Background polling interval in ms (minimum `250`) |
+| `--log-level <LEVEL>` | — | `4` | Verbosity passed to `openvpn3 log --log-level` (`0..=6`) |
+| `-h`, `--help` | — | — | Print help |
+| `-V`, `--version` | — | — | Print version |
+
+Headless subcommands (all support `--json`):
+
+```bash
+operettui status --json [--no-stats]
+operettui connect <config-name-or-path> [--json]
+operettui pause <session-path-name-or-device> [--json]
+operettui resume <session-path-name-or-device> [--json]
+operettui restart <session-path-name-or-device> [--json]
+operettui disconnect <session-path-name-or-device> [--json]
+```
+
+## Omarchy Shell Bar Extension
+
+This repository is directly compatible with Omarchy's plugin system (`manifest.json` at the repo root points to `extensions/omarchy-shell/Panel.qml`).
+
+### Install from Git (Omarchy CLI)
+
+First install the `operettui` binary onto `PATH` (`cargo install --path .`), then add and enable the bar plugin:
+
+```bash
+omarchy plugin add https://github.com/NikitaKurganovich/OperetTUI.git --enable
+```
+
+### Install Locally from This Checkout
+
+```bash
+./extensions/omarchy-shell/install.sh --enable --section right
+```
+
+Pass `--skip-cargo-install` if `operettui` is already installed on `PATH`.
+
+### Bar & Popup Controls
+
+- **Bar Left Click**: Open keyboard-navigable VPN popup (`j`/`k`/arrows, `Enter`/`Space`, `p` pause/resume, `R` restart, `d` disconnect, `r` refresh, `o` open OperetTUI, `Esc` close)
+- **Bar Right Click**: Quick toggle (disconnect active session, resume paused session, or connect most recently used profile)
+- **Bar Middle Click**: Refresh VPN status immediately
+
+## Keybindings (TUI)
+
+| Key | Scope | Action |
+| --- | --- | --- |
+| `Tab` / `Shift+Tab` / `h` / `l` | Global | Cycle active pane |
+| `1` / `2` / `3` / `4` | Global | Focus Configs / Sessions / Details & Stats / Logs |
+| `j` / `k` / `↑` / `↓` | List / Logs | Move selection or scroll logs |
+| `g` / `G` / `PgUp` / `PgDn` | List / Logs | Jump to top/bottom or page logs |
+| `r` | Global | Refresh configs, sessions, and stats immediately |
+| `Enter` / `s` | Configs | Start selected configuration profile in background |
+| `p` | Session panes | Pause connected session or resume paused session |
+| `R` | Session panes | Restart selected session (with confirmation) |
+| `d` | Session panes | Disconnect selected session (with confirmation) |
+| `f` | Logs | Toggle log auto-follow |
+| `c` | Logs | Clear log buffer |
+| `?` / `Esc` | Global | Toggle / close help overlay |
+| `q` / `Ctrl+c` | Global | Quit OperetTUI |
+
+## Architecture
+
+```text
+.
+├── manifest.json                   # Omarchy Shell plugin manifest (bar-widget)
+├── docs/
+│   └── PLAN.md                     # Cross-platform (macOS/Windows) & Omarchy roadmap
+├── extensions/omarchy-shell/
+│   ├── Panel.qml                   # BarIconButton + KeyboardPanel popup UI
+│   ├── Service.qml                 # Async Process polling & action runner
+│   ├── Model.js                    # JSON parsing, bounds clamping, markup neutralization
+│   ├── VpnIcon.qml                 # Theme-colored shield indicator
+│   ├── PlainText.qml               # Text.PlainText wrapper
+│   ├── i18n/en.json                # Omarchy Commons.Translations catalog
+│   ├── install.sh                  # Local binary + plugin installer
+│   └── tests/model.test.mjs        # Node unit & XSS regression tests
+└── src/
+    ├── main.rs                     # CLI parsing, headless dispatch, and TUI bootstrap
+    ├── lib.rs                      # Public crate exports
+    ├── cli.rs                      # clap CLI flags, subcommands, and validation
+    ├── headless.rs                 # Headless status aggregation & target resolution
+    ├── error.rs                    # Shared Error / Result types
+    ├── openvpn3/
+    │   ├── mod.rs                  # Async OpenVpn3Backend trait, capabilities & LogStream
+    │   ├── models.rs               # Domain structs & JSON output models
+    │   ├── parser.rs               # JSON and text parsers for openvpn3 CLI output
+    │   └── cli_backend.rs          # CliBackend wrapping tokio::process::Command
+    ├── app/
+    │   ├── mod.rs                  # Pure App state, key handling, throughput math
+    │   ├── action.rs               # BackendCommand / BackendEvent messages
+    │   └── runner.rs               # Tokio + Crossterm event loop and log stream management
+    └── ui/
+        ├── mod.rs
+        ├── theme.rs                # Terminal-adaptive ANSI color palette
+        ├── format.rs               # Byte, throughput rate, and counter formatters
+        └── widgets.rs              # Ratatui pane layout, modals, and rendering
+```
+
+The `OpenVpn3Backend` trait + `BackendCapabilities` model isolate platform specifics so upcoming **OpenVPN Connect v3** and **OpenVPN Community (`--management`)** backends for macOS and Windows plug cleanly into both the TUI and headless CLI.
+
+## Development Checks
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+node --test extensions/omarchy-shell/tests/model.test.mjs
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
