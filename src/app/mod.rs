@@ -980,12 +980,12 @@ mod tests {
 
         // Disconnect prompts confirmation first
         let cmds = app.handle_key(press(KeyCode::Char('d')));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(app.confirm.is_some());
 
         // Cancel with 'n'
         let cmds = app.handle_key(press(KeyCode::Char('n')));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(app.confirm.is_none());
 
         // Confirm with 'd' then 'y'

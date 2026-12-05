@@ -454,7 +454,7 @@ mod tests {
         );
 
         let snap_no_stats = collect_status(&backend, false).await.expect("no stats");
-        assert!(snap_no_stats.stats.is_empty());
+        assert_eq!(snap_no_stats.stats, BTreeMap::new());
     }
 
     #[tokio::test]
