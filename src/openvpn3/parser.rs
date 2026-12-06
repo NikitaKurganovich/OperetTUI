@@ -377,12 +377,17 @@ Connected to: udp:142.11.255.34:1194
 
     #[test]
     fn parses_empty_configs_variants() {
-        assert!(parse_configs_json("").expect("empty").is_empty());
-        assert!(parse_configs_json("{}").expect("empty object").is_empty());
-        assert!(
-            parse_configs_json("No configurations available")
-                .expect("text fallback")
-                .is_empty()
+        assert_eq!(
+            parse_configs_json("").expect("empty"),
+            Vec::<ConfigProfile>::new()
+        );
+        assert_eq!(
+            parse_configs_json("{}").expect("empty object"),
+            Vec::<ConfigProfile>::new()
+        );
+        assert_eq!(
+            parse_configs_json("No configurations available").expect("text fallback"),
+            Vec::<ConfigProfile>::new()
         );
     }
 
@@ -455,8 +460,11 @@ Connected to: tcp:10.0.0.1:443
 
     #[test]
     fn parses_no_sessions_available() {
-        assert!(parse_sessions_list("No sessions available\n").is_empty());
-        assert!(parse_sessions_list("").is_empty());
+        assert_eq!(
+            parse_sessions_list("No sessions available\n"),
+            Vec::<Session>::new()
+        );
+        assert_eq!(parse_sessions_list(""), Vec::<Session>::new());
     }
 
     #[test]

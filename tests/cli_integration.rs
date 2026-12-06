@@ -465,7 +465,7 @@ esac
     .await
     .expect("status --no-stats");
     let no_stats_snap: StatusSnapshot = serde_json::from_str(&no_stats_out).expect("status json");
-    assert!(no_stats_snap.stats.is_empty());
+    assert_eq!(no_stats_snap.stats, std::collections::BTreeMap::new());
     assert_eq!(no_stats_snap.connected_count, 1);
 
     let full_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
