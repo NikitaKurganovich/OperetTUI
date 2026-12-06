@@ -1,0 +1,42 @@
+{
+  "bar.notInstalled": "OperetTUI binary not found",
+  "bar.disconnected": "OpenVPN 3: Disconnected",
+  "bar.errorPrefix": "OpenVPN 3 error: ",
+  "panel.title": "OpenVPN 3",
+  "panel.connected": "Connected",
+  "panel.paused": "Paused",
+  "panel.connecting": "Connecting",
+  "panel.authRequired": "Auth required",
+  "panel.disconnected": "Disconnected",
+  "panel.sessionsHeader": {
+    "one": "%1 Active Session",
+    "other": "%1 Active Sessions"
+  },
+  "panel.profilesHeader": {
+    "one": "%1 Profile",
+    "other": "%1 Profiles"
+  },
+  "panel.noProfiles": "No OpenVPN 3 profiles imported. Use: openvpn3 config-import --config <file.ovpn>",
+  "panel.noSessions": "No active VPN sessions. Select a profile below to connect.",
+  "panel.missingBinary": "Could not run `%1`. Install OperetTUI on PATH or set the executable path in widget settings.",
+  "panel.refreshTooltip": "Refresh status (r)",
+  "panel.openTuiTooltip": "Open OperetTUI (o)",
+  "panel.pauseTooltip": "Pause session (p)",
+  "panel.resumeTooltip": "Resume session (p)",
+  "panel.restartTooltip": "Restart session (R)",
+  "panel.disconnectTooltip": "Disconnect session (d)",
+  "panel.connectHint": "Connect",
+  "panel.usesCount": {
+    "one": "%1 use",
+    "other": "%1 uses"
+  },
+  "panel.dcoBadge": "DCO",
+  "panel.invalidBadge": "Invalid",
+  "panel.activeBadge": "Active",
+  "panel.commandFailed": "OpenVPN 3 command failed",
+  "panel.connectingAction": "Connecting %1…",
+  "panel.disconnectingAction": "Disconnecting %1…",
+  "panel.pausingAction": "Pausing %1…",
+  "panel.resumingAction": "Resuming %1…",
+  "panel.restartingAction": "Restarting %1…"
+}

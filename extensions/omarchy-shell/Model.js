@@ -1,0 +1,281 @@
+.pragma library
+
+const MAX_PAYLOAD_BYTES = 524288
+const MAX_ITEMS = 256
+const MAX_STRING_LEN = 256
+const MAX_ERRORS = 16
+
+function clampString(value, maxLen) {
+  var limit = typeof maxLen === "number" && maxLen > 0 ? maxLen : MAX_STRING_LEN
+  if (value === null || value === undefined) return ""
+  var str = String(value)
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (str.length > limit) return str.slice(0, limit - 1) + "…"
+  return str
+}
+
+function neutralizeMarkup(value) {
+  if (value === null || value === undefined) return ""
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+function isValidBinaryName(value) {
+  if (typeof value !== "string") return false
+  var trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_STRING_LEN) return false
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return false
+  if (trimmed.charAt(0) === "-") return false
+  return true
+}
+
+function toSafeNumber(value) {
+  var n = Number(value)
+  if (!isFinite(n) || n < 0) return 0
+  return n
+}
+
+function normalizeConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  var path = clampString(raw.path, 256)
+  var name = clampString(raw.name, 128) || path
+  if (!path && !name) return null
+  return {
+    path: path,
+    name: name,
+    useCount: Math.floor(toSafeNumber(raw.use_count)),
+    dco: raw.dco === true,
+    valid: raw.valid !== false,
+    lastUsed: clampString(raw.last_used, 64),
+    lastUsedTstamp: toSafeNumber(raw.last_used_tstamp),
+    imported: clampString(raw.imported, 64)
+  }
+}
+
+function normalizeSession(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  var path = clampString(raw.path, 256)
+  var configName = clampString(raw.config_name, 128) || path
+  if (!path && !configName) return null
+  return {
+    path: path,
+    configName: configName,
+    device: clampString(raw.device, 32),
+    connectedTo: clampString(raw.connected_to, 128),
+    status: clampString(raw.status, 128),
+    statusKind: clampString(raw.status_kind, 32) || "Unknown",
+    pid: raw.pid !== null && raw.pid !== undefined ? Math.floor(toSafeNumber(raw.pid)) : 0,
+    owner: clampString(raw.owner, 64),
+    created: clampString(raw.created, 64)
+  }
+}
+
+function normalizeStats(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  return {
+    bytesIn: toSafeNumber(raw.BYTES_IN),
+    bytesOut: toSafeNumber(raw.BYTES_OUT),
+    tunBytesIn: toSafeNumber(raw.TUN_BYTES_IN),
+    tunBytesOut: toSafeNumber(raw.TUN_BYTES_OUT),
+    packetsIn: toSafeNumber(raw.PACKETS_IN),
+    packetsOut: toSafeNumber(raw.PACKETS_OUT),
+    tunPacketsIn: toSafeNumber(raw.TUN_PACKETS_IN),
+    tunPacketsOut: toSafeNumber(raw.TUN_PACKETS_OUT),
+    keepaliveTimeout: Math.floor(toSafeNumber(raw.KEEPALIVE_TIMEOUT)),
+    nReconnect: Math.floor(toSafeNumber(raw.N_RECONNECT))
+  }
+}
+
+function normalizeCapabilities(raw) {
+  var src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
+  return {
+    pauseResume: src.pause_resume !== false,
+    restart: src.restart !== false,
+    sessionStats: src.session_stats !== false,
+    multiSession: src.multi_session !== false,
+    liveLogs: src.live_logs !== false
+  }
+}
+
+function parseStatusPayload(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return { ok: false, error: "Empty status response" }
+  }
+  if (raw.length > MAX_PAYLOAD_BYTES) {
+    return { ok: false, error: "Status payload exceeded size limit" }
+  }
+
+  var parsed = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch (e) {
+    return { ok: false, error: "Invalid JSON status payload" }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, error: "Malformed status payload" }
+  }
+
+  var rawConfigs = Array.isArray(parsed.configs) ? parsed.configs : []
+  var configs = []
+  for (var i = 0; i < rawConfigs.length && configs.length < MAX_ITEMS; i++) {
+    var cfg = normalizeConfig(rawConfigs[i])
+    if (cfg) configs.push(cfg)
+  }
+
+  var rawSessions = Array.isArray(parsed.sessions) ? parsed.sessions : []
+  var sessions = []
+  var connectedCount = 0
+  var pausedCount = 0
+  for (var j = 0; j < rawSessions.length && sessions.length < MAX_ITEMS; j++) {
+    var ses = normalizeSession(rawSessions[j])
+    if (ses) {
+      sessions.push(ses)
+      if (ses.statusKind === "Connected") connectedCount += 1
+      else if (ses.statusKind === "Paused") pausedCount += 1
+    }
+  }
+
+  var stats = {}
+  if (parsed.stats && typeof parsed.stats === "object" && !Array.isArray(parsed.stats)) {
+    var statKeys = Object.keys(parsed.stats)
+    for (var k = 0; k < statKeys.length && k < MAX_ITEMS; k++) {
+      var key = clampString(statKeys[k], 256)
+      if (!key) continue
+      var st = normalizeStats(parsed.stats[statKeys[k]])
+      if (st) stats[key] = st
+    }
+  }
+
+  var rawErrors = Array.isArray(parsed.errors) ? parsed.errors : []
+  var errors = []
+  for (var m = 0; m < rawErrors.length && errors.length < MAX_ERRORS; m++) {
+    var errStr = clampString(rawErrors[m], 256)
+    if (errStr) errors.push(errStr)
+  }
+
+  return {
+    ok: true,
+    data: {
+      version: clampString(parsed.version, 128),
+      backend: clampString(parsed.backend, 64),
+      capabilities: normalizeCapabilities(parsed.capabilities),
+      configs: configs,
+      sessions: sessions,
+      stats: stats,
+      connectedCount: connectedCount,
+      pausedCount: pausedCount,
+      errors: errors
+    }
+  }
+}
+
+function formatBytes(bytes, formatNumberFn) {
+  var units = ["B", "KiB", "MiB", "GiB", "TiB"]
+  var num = Number(bytes)
+  if (!isFinite(num) || num < 0) num = 0
+  var fmt = typeof formatNumberFn === "function" ? formatNumberFn : null
+
+  if (num < 1024) {
+    var whole = Math.round(num)
+    return (fmt ? fmt(whole, 0) : String(whole)) + " B"
+  }
+
+  var unitIdx = 0
+  while (num >= 1024 && unitIdx + 1 < units.length) {
+    num /= 1024
+    unitIdx += 1
+  }
+
+  var rendered = fmt ? fmt(num, 1) : num.toFixed(1)
+  return rendered + " " + units[unitIdx]
+}
+
+function pickQuickToggleAction(state) {
+  var sessions = state && Array.isArray(state.sessions) ? state.sessions : []
+  var configs = state && Array.isArray(state.configs) ? state.configs : []
+
+  for (var i = 0; i < sessions.length; i++) {
+    var s = sessions[i]
+    if (s.statusKind === "Connected" || s.statusKind === "Connecting" || s.statusKind === "AuthRequired") {
+      return {
+        kind: "disconnect",
+        target: s.path || s.configName,
+        label: s.configName
+      }
+    }
+  }
+
+  for (var j = 0; j < sessions.length; j++) {
+    var p = sessions[j]
+    if (p.statusKind === "Paused") {
+      return {
+        kind: "resume",
+        target: p.path || p.configName,
+        label: p.configName
+      }
+    }
+  }
+
+  var best = null
+  for (var k = 0; k < configs.length; k++) {
+    var c = configs[k]
+    if (c.valid === false) continue
+    if (!best || toSafeNumber(c.lastUsedTstamp) > toSafeNumber(best.lastUsedTstamp)) {
+      best = c
+    }
+  }
+
+  if (best) {
+    return {
+      kind: "connect",
+      target: best.path || best.name,
+      label: best.name
+    }
+  }
+
+  return null
+}
+
+function summarizeTooltip(state, labels) {
+  var l = labels || {}
+  if (!state || state.installed === false) {
+    return neutralizeMarkup(l.notInstalled || "OperetTUI: operettui binary not found")
+  }
+
+  var sessions = Array.isArray(state.sessions) ? state.sessions : []
+  var stats = state.stats && typeof state.stats === "object" ? state.stats : {}
+
+  if (sessions.length === 0) {
+    if (state.lastError) {
+      var errMsg = clampString(state.lastError, 160)
+      return neutralizeMarkup((l.errorPrefix || "OpenVPN 3 error: ") + errMsg)
+    }
+    return neutralizeMarkup(l.disconnected || "OpenVPN 3: Disconnected")
+  }
+
+  var lines = []
+  for (var i = 0; i < sessions.length && i < 4; i++) {
+    var s = sessions[i]
+    var head = clampString(s.configName, 64)
+    if (s.device) head += " (" + clampString(s.device, 16) + ")"
+    head += " — " + clampString(s.statusKind, 24)
+    var st = stats[s.path]
+    if (st) {
+      head += " [↓ " + formatBytes(st.tunBytesIn || st.bytesIn) + " ↑ " + formatBytes(st.tunBytesOut || st.bytesOut) + "]"
+    }
+    lines.push(head)
+  }
+
+  if (sessions.length > 4) {
+    lines.push("+" + (sessions.length - 4) + " more")
+  }
+
+  return neutralizeMarkup(lines.join("\n"))
+}
