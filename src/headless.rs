@@ -1,0 +1,537 @@
+use std::collections::BTreeMap;
+
+use futures::future::join_all;
+
+use crate::cli::Commands;
+use crate::error::{Error, Result};
+use crate::openvpn3::OpenVpn3Backend;
+use crate::openvpn3::models::{CommandOutcome, SessionAction, SessionStatusKind, StatusSnapshot};
+
+const CONFIG_DBUS_PREFIX: &str = "/net/openvpn/v3/configuration/";
+const SESSION_DBUS_PREFIX: &str = "/net/openvpn/v3/sessions/";
+
+/// Collects a full status snapshot from the configured backend for headless consumers.
+pub async fn collect_status(
+    backend: &dyn OpenVpn3Backend,
+    include_stats: bool,
+) -> Result<StatusSnapshot> {
+    let (version_res, configs_res, sessions_res) = tokio::join!(
+        backend.version(),
+        backend.list_configs(),
+        backend.list_sessions()
+    );
+
+    if let (Err(Error::BinaryNotFound { binary }), Err(Error::BinaryNotFound { .. })) =
+        (&configs_res, &sessions_res)
+    {
+        return Err(Error::BinaryNotFound {
+            binary: binary.clone(),
+        });
+    }
+
+    let mut errors = Vec::new();
+    let version = match version_res {
+        Ok(v) => Some(v),
+        Err(err) => {
+            errors.push(err.to_string());
+            None
+        }
+    };
+    let configs = match configs_res {
+        Ok(list) => list,
+        Err(err) => {
+            errors.push(err.to_string());
+            Vec::new()
+        }
+    };
+    let sessions = match sessions_res {
+        Ok(list) => list,
+        Err(err) => {
+            errors.push(err.to_string());
+            Vec::new()
+        }
+    };
+
+    let capabilities = backend.capabilities();
+    let mut stats = BTreeMap::new();
+    if include_stats && capabilities.session_stats && !sessions.is_empty() {
+        let fetched = join_all(sessions.iter().map(|session| async {
+            let res = backend.session_stats(&session.path).await;
+            (session.path.clone(), res)
+        }))
+        .await;
+        for (path, res) in fetched {
+            if let Ok(entry) = res {
+                stats.insert(path, entry);
+            }
+        }
+    }
+
+    let connected_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Connected)
+        .count();
+    let paused_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Paused)
+        .count();
+
+    Ok(StatusSnapshot {
+        version,
+        backend: backend.backend_name().to_string(),
+        capabilities,
+        configs,
+        sessions,
+        stats,
+        connected_count,
+        paused_count,
+        errors,
+    })
+}
+
+/// Resolves a configuration D-Bus path or profile name to a unique D-Bus config path.
+pub async fn resolve_config_path(backend: &dyn OpenVpn3Backend, target: &str) -> Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(Error::TargetNotFound {
+            kind: "config".to_string(),
+            target: target.to_string(),
+        });
+    }
+    if trimmed.starts_with(CONFIG_DBUS_PREFIX) {
+        return Ok(trimmed.to_string());
+    }
+
+    let configs = backend.list_configs().await?;
+    resolve_unique(
+        &configs,
+        "config",
+        trimmed,
+        |c| c.path.as_str(),
+        |c, t| c.name == t,
+        |c, t| c.name.eq_ignore_ascii_case(t),
+    )
+}
+
+/// Resolves a session D-Bus path, config name, or tunnel device to a unique D-Bus session path.
+pub async fn resolve_session_path(backend: &dyn OpenVpn3Backend, target: &str) -> Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(Error::TargetNotFound {
+            kind: "session".to_string(),
+            target: target.to_string(),
+        });
+    }
+    if trimmed.starts_with(SESSION_DBUS_PREFIX) {
+        return Ok(trimmed.to_string());
+    }
+
+    let sessions = backend.list_sessions().await?;
+    resolve_unique(
+        &sessions,
+        "session",
+        trimmed,
+        |s| s.path.as_str(),
+        |s, t| s.config_name == t || s.device.as_deref() == Some(t),
+        |s, t| {
+            s.config_name.eq_ignore_ascii_case(t)
+                || s.device
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(t))
+        },
+    )
+}
+
+/// Executes a headless CLI subcommand and formats the output string.
+pub async fn execute_subcommand(
+    backend: &dyn OpenVpn3Backend,
+    command: Commands,
+) -> Result<String> {
+    match command {
+        Commands::Status { json, no_stats } => {
+            let snapshot = collect_status(backend, !no_stats).await?;
+            if json {
+                serialize_json(&snapshot)
+            } else {
+                Ok(format_status_text(&snapshot))
+            }
+        }
+        Commands::Connect { target, json } => {
+            let config_path = resolve_config_path(backend, &target).await?;
+            let message = backend.start_session(&config_path).await?;
+            format_outcome("connect", config_path, message, json)
+        }
+        Commands::Disconnect { target, json } => {
+            run_manage_subcommand(backend, &target, SessionAction::Disconnect, json).await
+        }
+        Commands::Pause { target, json } => {
+            run_manage_subcommand(backend, &target, SessionAction::Pause, json).await
+        }
+        Commands::Resume { target, json } => {
+            run_manage_subcommand(backend, &target, SessionAction::Resume, json).await
+        }
+        Commands::Restart { target, json } => {
+            run_manage_subcommand(backend, &target, SessionAction::Restart, json).await
+        }
+    }
+}
+
+async fn run_manage_subcommand(
+    backend: &dyn OpenVpn3Backend,
+    target: &str,
+    action: SessionAction,
+    json: bool,
+) -> Result<String> {
+    let session_path = resolve_session_path(backend, target).await?;
+    let message = backend.manage_session(&session_path, action).await?;
+    format_outcome(action.label(), session_path, message, json)
+}
+
+fn format_outcome(action: &str, target: String, message: String, json: bool) -> Result<String> {
+    if json {
+        let outcome = CommandOutcome {
+            ok: true,
+            action: action.to_string(),
+            target,
+            message,
+        };
+        serialize_json(&outcome)
+    } else if message.is_empty() {
+        Ok(format!("{action} succeeded: {target}"))
+    } else {
+        Ok(message)
+    }
+}
+
+fn format_status_text(snapshot: &StatusSnapshot) -> String {
+    let mut lines = Vec::new();
+    let version = snapshot.version.as_deref().unwrap_or("unknown");
+    lines.push(format!("Backend: {} ({version})", snapshot.backend));
+    lines.push(format!("Configs: {}", snapshot.configs.len()));
+    lines.push(format!(
+        "Sessions: {} ({} connected, {} paused)",
+        snapshot.sessions.len(),
+        snapshot.connected_count,
+        snapshot.paused_count
+    ));
+    for session in &snapshot.sessions {
+        let dev = session.device.as_deref().unwrap_or("-");
+        let endpoint = session.connected_to.as_deref().unwrap_or("-");
+        lines.push(format!(
+            "  - {} [{}] ({dev}) {endpoint} :: {}",
+            session.config_name,
+            session.status_kind.label(),
+            session.status
+        ));
+    }
+    for err in &snapshot.errors {
+        lines.push(format!("Error: {err}"));
+    }
+    lines.join("\n")
+}
+
+fn serialize_json<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|err| Error::Parse {
+        context: "JSON output".to_string(),
+        message: err.to_string(),
+    })
+}
+
+fn resolve_unique<T, P, E, C>(
+    items: &[T],
+    kind: &str,
+    target: &str,
+    path_of: P,
+    exact_match: E,
+    ci_match: C,
+) -> Result<String>
+where
+    P: Fn(&T) -> &str,
+    E: Fn(&T, &str) -> bool,
+    C: Fn(&T, &str) -> bool,
+{
+    if let Some(item) = items.iter().find(|item| path_of(item) == target) {
+        return Ok(path_of(item).to_string());
+    }
+
+    let exact: Vec<&str> = items
+        .iter()
+        .filter(|item| exact_match(item, target))
+        .map(&path_of)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].to_string());
+    }
+    if exact.len() > 1 {
+        return Err(Error::AmbiguousTarget {
+            kind: kind.to_string(),
+            target: target.to_string(),
+            matches: exact.len(),
+        });
+    }
+
+    let ci: Vec<&str> = items
+        .iter()
+        .filter(|item| ci_match(item, target))
+        .map(&path_of)
+        .collect();
+    if ci.len() == 1 {
+        return Ok(ci[0].to_string());
+    }
+    if ci.len() > 1 {
+        return Err(Error::AmbiguousTarget {
+            kind: kind.to_string(),
+            target: target.to_string(),
+            matches: ci.len(),
+        });
+    }
+
+    Err(Error::TargetNotFound {
+        kind: kind.to_string(),
+        target: target.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::openvpn3::LogStream;
+    use crate::openvpn3::models::{BackendCapabilities, ConfigProfile, Session, SessionStats};
+
+    struct MockBackend {
+        missing: bool,
+        configs: Vec<ConfigProfile>,
+        sessions: Vec<Session>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl MockBackend {
+        fn sample() -> Self {
+            Self {
+                missing: false,
+                configs: vec![
+                    ConfigProfile {
+                        path: "/net/openvpn/v3/configuration/c1".to_string(),
+                        name: "RackNerd".to_string(),
+                        imported: None,
+                        imported_tstamp: None,
+                        last_used: None,
+                        last_used_tstamp: None,
+                        use_count: 1,
+                        dco: false,
+                        valid: true,
+                        transfer_owner_session: false,
+                        tags: Vec::new(),
+                        acl: None,
+                    },
+                    ConfigProfile {
+                        path: "/net/openvpn/v3/configuration/c2".to_string(),
+                        name: "Office".to_string(),
+                        imported: None,
+                        imported_tstamp: None,
+                        last_used: None,
+                        last_used_tstamp: None,
+                        use_count: 0,
+                        dco: true,
+                        valid: true,
+                        transfer_owner_session: false,
+                        tags: Vec::new(),
+                        acl: None,
+                    },
+                ],
+                sessions: vec![Session {
+                    path: "/net/openvpn/v3/sessions/s1".to_string(),
+                    config_name: "RackNerd".to_string(),
+                    created: None,
+                    pid: Some(1234),
+                    owner: Some("user".to_string()),
+                    device: Some("tun0".to_string()),
+                    connected_to: Some("udp:1.2.3.4:1194".to_string()),
+                    status: "Connection, Client connected".to_string(),
+                    status_kind: SessionStatusKind::Connected,
+                }],
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl OpenVpn3Backend for MockBackend {
+        fn backend_name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                pause_resume: true,
+                restart: true,
+                session_stats: true,
+                multi_session: true,
+                live_logs: true,
+            }
+        }
+
+        async fn version(&self) -> Result<String> {
+            if self.missing {
+                return Err(Error::BinaryNotFound {
+                    binary: "openvpn3".to_string(),
+                });
+            }
+            Ok("OpenVPN3/Linux v27.1".to_string())
+        }
+
+        async fn list_configs(&self) -> Result<Vec<ConfigProfile>> {
+            if self.missing {
+                return Err(Error::BinaryNotFound {
+                    binary: "openvpn3".to_string(),
+                });
+            }
+            Ok(self.configs.clone())
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<Session>> {
+            if self.missing {
+                return Err(Error::BinaryNotFound {
+                    binary: "openvpn3".to_string(),
+                });
+            }
+            Ok(self.sessions.clone())
+        }
+
+        async fn session_stats(&self, session_path: &str) -> Result<SessionStats> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("stats:{session_path}"));
+            Ok(SessionStats {
+                tun_bytes_in: 4096,
+                tun_bytes_out: 2048,
+                ..SessionStats::default()
+            })
+        }
+
+        async fn start_session(&self, config_path: &str) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("start:{config_path}"));
+            Ok("Started".to_string())
+        }
+
+        async fn manage_session(
+            &self,
+            session_path: &str,
+            action: SessionAction,
+        ) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("manage:{session_path}:{}", action.label()));
+            Ok("Managed".to_string())
+        }
+
+        async fn stream_logs(&self, _session_path: &str, _log_level: u8) -> Result<LogStream> {
+            unreachable!("not used in headless tests")
+        }
+    }
+
+    #[tokio::test]
+    async fn collects_status_with_and_without_stats() {
+        let backend = MockBackend::sample();
+        let snap = collect_status(&backend, true).await.expect("status");
+        assert_eq!(snap.connected_count, 1);
+        assert_eq!(snap.paused_count, 0);
+        assert_eq!(snap.configs.len(), 2);
+        assert_eq!(
+            snap.stats
+                .get("/net/openvpn/v3/sessions/s1")
+                .map(|s| s.tun_bytes_in),
+            Some(4096)
+        );
+
+        let snap_no_stats = collect_status(&backend, false).await.expect("no stats");
+        assert!(snap_no_stats.stats.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolves_targets_and_reports_missing_or_ambiguous() {
+        let mut backend = MockBackend::sample();
+        assert_eq!(
+            resolve_config_path(&backend, "racknerd")
+                .await
+                .expect("ci match"),
+            "/net/openvpn/v3/configuration/c1"
+        );
+        assert_eq!(
+            resolve_session_path(&backend, "tun0")
+                .await
+                .expect("device match"),
+            "/net/openvpn/v3/sessions/s1"
+        );
+        assert!(matches!(
+            resolve_config_path(&backend, "missing").await,
+            Err(Error::TargetNotFound { .. })
+        ));
+
+        backend.configs.push(ConfigProfile {
+            path: "/net/openvpn/v3/configuration/c3".to_string(),
+            name: "Office".to_string(),
+            imported: None,
+            imported_tstamp: None,
+            last_used: None,
+            last_used_tstamp: None,
+            use_count: 0,
+            dco: false,
+            valid: true,
+            transfer_owner_session: false,
+            tags: Vec::new(),
+            acl: None,
+        });
+        assert!(matches!(
+            resolve_config_path(&backend, "Office").await,
+            Err(Error::AmbiguousTarget { matches: 2, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn executes_headless_subcommands_and_handles_missing_binary() {
+        let backend = MockBackend::sample();
+        let out = execute_subcommand(
+            &backend,
+            Commands::Connect {
+                target: "Office".to_string(),
+                json: true,
+            },
+        )
+        .await
+        .expect("connect json");
+        let parsed: CommandOutcome = serde_json::from_str(&out).expect("valid json");
+        assert!(parsed.ok);
+        assert_eq!(parsed.action, "connect");
+        assert_eq!(parsed.target, "/net/openvpn/v3/configuration/c2");
+
+        let pause_out = execute_subcommand(
+            &backend,
+            Commands::Pause {
+                target: "tun0".to_string(),
+                json: true,
+            },
+        )
+        .await
+        .expect("pause json");
+        let pause_parsed: CommandOutcome = serde_json::from_str(&pause_out).expect("valid json");
+        assert_eq!(pause_parsed.action, "pause");
+        assert_eq!(pause_parsed.target, "/net/openvpn/v3/sessions/s1");
+
+        let mut missing_backend = MockBackend::sample();
+        missing_backend.missing = true;
+        let err = collect_status(&missing_backend, true)
+            .await
+            .expect_err("binary missing propagates");
+        assert!(matches!(err, Error::BinaryNotFound { .. }));
+    }
+}

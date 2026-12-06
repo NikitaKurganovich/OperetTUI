@@ -1,0 +1,802 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Quickshell
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "Model.js" as Model
+
+Panel {
+  id: root
+  moduleName: "io.github.nikitakurganovich.operettui"
+  ipcTarget: "io.github.nikitakurganovich.operettui"
+  manageIpc: false
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  Service {
+    id: vpn
+    settings: root.settings
+    panelOpen: root.opened
+  }
+
+  // Cursor state: "header" (0=refresh, 1=openTui) | "sessions" | "profiles"
+  property string focusSection: "header"
+  property int headerIndex: 1
+  property int sessionIndex: 0
+  property int profileIndex: 0
+  property bool cursorActive: false
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
+  readonly property color dim: Qt.darker(foreground, 1.55)
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property bool showProfileName: setting("showProfileName", false) === true
+  readonly property color barIconColor: vpn.active
+    ? barForeground
+    : (vpn.pausedOnly ? accent : Qt.darker(barForeground, 1.55))
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, accent) : "transparent"
+  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, accent) : "transparent"
+
+  readonly property string heroMeta: {
+    if (!vpn.installed) return strings.t("bar.notInstalled")
+    if (vpn.connectedCount > 0) {
+      var first = vpn.sessions[0]
+      var dev = first && first.device ? " · " + first.device : ""
+      return strings.t("panel.connected") + dev
+    }
+    if (vpn.pausedCount > 0) return strings.t("panel.paused")
+    if (vpn.sessions.length > 0) return String(vpn.sessions[0].statusKind || strings.t("panel.connecting"))
+    return strings.t("panel.disconnected")
+  }
+
+  readonly property string heroTitle: {
+    if (vpn.sessions.length > 0) return String(vpn.sessions[0].configName || strings.t("panel.title"))
+    return strings.t("panel.title")
+  }
+
+  readonly property string barTooltipText: Model.summarizeTooltip({
+    installed: vpn.installed,
+    sessions: vpn.sessions,
+    stats: vpn.stats,
+    lastError: vpn.lastError
+  }, {
+    notInstalled: strings.t("bar.notInstalled"),
+    disconnected: strings.t("bar.disconnected"),
+    errorPrefix: strings.t("bar.errorPrefix")
+  })
+
+  function ensureCursor() {
+    if (vpn.sessions.length > 0) {
+      sessionIndex = Math.max(0, Math.min(sessionIndex, vpn.sessions.length - 1))
+    } else {
+      sessionIndex = 0
+      if (focusSection === "sessions") {
+        focusSection = vpn.configs.length > 0 ? "profiles" : "header"
+      }
+    }
+
+    if (vpn.configs.length > 0) {
+      profileIndex = Math.max(0, Math.min(profileIndex, vpn.configs.length - 1))
+    } else {
+      profileIndex = 0
+      if (focusSection === "profiles") {
+        focusSection = vpn.sessions.length > 0 ? "sessions" : "header"
+      }
+    }
+  }
+
+  function selectedSession() {
+    if (vpn.sessions.length === 0) return null
+    var idx = Math.max(0, Math.min(sessionIndex, vpn.sessions.length - 1))
+    return vpn.sessions[idx]
+  }
+
+  function selectedProfile() {
+    if (vpn.configs.length === 0) return null
+    var idx = Math.max(0, Math.min(profileIndex, vpn.configs.length - 1))
+    return vpn.configs[idx]
+  }
+
+  function isProfileActive(profile) {
+    if (!profile) return false
+    for (var i = 0; i < vpn.sessions.length; i++) {
+      if (vpn.sessions[i].configName === profile.name) return true
+    }
+    return false
+  }
+
+  function moveCursor(dx, dy) {
+    ensureCursor()
+    if (dx !== 0 && focusSection === "header") {
+      headerIndex = Math.max(0, Math.min(1, headerIndex + dx))
+      return
+    }
+
+    if (dy > 0) {
+      if (focusSection === "header") {
+        if (vpn.sessions.length > 0) { focusSection = "sessions"; sessionIndex = 0 }
+        else if (vpn.configs.length > 0) { focusSection = "profiles"; profileIndex = 0 }
+      } else if (focusSection === "sessions") {
+        if (sessionIndex + 1 < vpn.sessions.length) sessionIndex += 1
+        else if (vpn.configs.length > 0) { focusSection = "profiles"; profileIndex = 0 }
+      } else if (focusSection === "profiles") {
+        if (profileIndex + 1 < vpn.configs.length) profileIndex += 1
+      }
+    } else if (dy < 0) {
+      if (focusSection === "profiles") {
+        if (profileIndex > 0) profileIndex -= 1
+        else if (vpn.sessions.length > 0) { focusSection = "sessions"; sessionIndex = vpn.sessions.length - 1 }
+        else focusSection = "header"
+      } else if (focusSection === "sessions") {
+        if (sessionIndex > 0) sessionIndex -= 1
+        else focusSection = "header"
+      }
+    }
+  }
+
+  function activateCursor() {
+    if (focusSection === "header") {
+      if (headerIndex === 0) vpn.refresh(true)
+      else {
+        root.close()
+        vpn.openTui()
+      }
+      return
+    }
+    if (focusSection === "sessions") {
+      var ses = selectedSession()
+      if (ses && vpn.capabilities.pauseResume) {
+        vpn.toggleSessionPause(
+          ses,
+          strings.t("panel.pausingAction").arg(ses.configName),
+          strings.t("panel.resumingAction").arg(ses.configName)
+        )
+      }
+      return
+    }
+    if (focusSection === "profiles") {
+      var cfg = selectedProfile()
+      if (cfg && cfg.valid) {
+        vpn.connectProfile(cfg.path || cfg.name, strings.t("panel.connectingAction").arg(cfg.name))
+      }
+    }
+  }
+
+  function triggerQuickToggle() {
+    vpn.quickToggle({
+      connecting: strings.t("panel.connectingAction").arg(vpn.primaryProfileName || "VPN"),
+      disconnecting: strings.t("panel.disconnectingAction").arg(vpn.primaryProfileName || "VPN"),
+      resuming: strings.t("panel.resumingAction").arg(vpn.primaryProfileName || "VPN")
+    })
+  }
+
+  onOpenedChanged: {
+    if (opened) {
+      cursorActive = false
+      ensureCursor()
+    }
+  }
+
+  Connections {
+    target: vpn
+    function onSessionsChanged() { root.ensureCursor() }
+    function onConfigsChanged() { root.ensureCursor() }
+  }
+
+  ShellIpc {
+    target: root.ipcTarget
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function refresh(): string { vpn.refresh(true); return "ok" }
+    function quickToggle(): string { return root.triggerQuickToggle() ? "ok" : "noop" }
+    function openTui(): string { vpn.openTui(); return "ok" }
+    function status(): string { return vpn.statusText }
+  }
+
+  TextMetrics {
+    id: barLabelMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.bar.iconFont
+    text: button.labelText
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    labelText: !(root.bar && root.bar.vertical) && root.showProfileName && vpn.primaryProfileName !== ""
+      ? Model.clampString(vpn.primaryProfileName, 18)
+      : ""
+    slotSize: labelText !== ""
+      ? Math.max(Style.bar.iconSlot, Math.ceil(barLabelMetrics.advanceWidth) + Style.bar.iconCanvas + Style.space(12))
+      : Style.bar.iconSlot
+    active: vpn.hasError
+    useActiveColor: vpn.hasError
+    activeColor: root.urgent
+    tooltipText: root.barTooltipText
+    iconComponent: Component {
+      Item {
+        VpnIcon {
+          x: (parent.width - width) / 2
+          y: (parent.height - height) / 2
+          iconSize: button.iconSize
+          color: root.barIconColor
+          badgeColor: root.urgent
+          connected: vpn.active
+          paused: vpn.pausedOnly
+          crossed: vpn.installed && !vpn.active && !vpn.pausedOnly && vpn.sessions.length === 0
+          warning: !vpn.installed || vpn.lastError !== ""
+        }
+      }
+    }
+    onPressed: function(buttonCode) {
+      if (buttonCode === Qt.RightButton) root.triggerQuickToggle()
+      else if (buttonCode === Qt.MiddleButton) vpn.refresh(true)
+      else root.toggle()
+    }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: button
+    owner: root
+    bar: root.bar
+    open: root.opened
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(520))
+
+    content: PanelKeyCatcher {
+      id: keyCatcher
+      implicitHeight: column.implicitHeight
+      anchors.fill: parent
+
+      onMoveRequested: function(dx, dy) {
+        if (!root.cursorActive) {
+          root.cursorActive = true
+          root.ensureCursor()
+          return
+        }
+        root.moveCursor(dx, dy)
+      }
+      onActivateRequested: {
+        if (root.cursorActive) root.activateCursor()
+      }
+      onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onDeleteRequested: {
+        var ses = root.selectedSession()
+        if (ses) {
+          vpn.disconnectSession(
+            ses.path || ses.configName,
+            strings.t("panel.disconnectingAction").arg(ses.configName)
+          )
+        }
+      }
+      onTextKey: function(t) {
+        if (t === "r") {
+          vpn.refresh(true)
+        } else if (t === "R") {
+          var rs = root.selectedSession()
+          if (rs && vpn.capabilities.restart) {
+            vpn.restartSession(
+              rs.path || rs.configName,
+              strings.t("panel.restartingAction").arg(rs.configName)
+            )
+          }
+        } else if (t === "p" || t === "P") {
+          var ps = root.selectedSession()
+          if (ps && vpn.capabilities.pauseResume) {
+            vpn.toggleSessionPause(
+              ps,
+              strings.t("panel.pausingAction").arg(ps.configName),
+              strings.t("panel.resumingAction").arg(ps.configName)
+            )
+          }
+        } else if (t === "d") {
+          var ds = root.selectedSession()
+          if (ds) {
+            vpn.disconnectSession(
+              ds.path || ds.configName,
+              strings.t("panel.disconnectingAction").arg(ds.configName)
+            )
+          }
+        } else if (t === "o" || t === "O") {
+          root.close()
+          vpn.openTui()
+        }
+      }
+
+      Flickable {
+        id: panelFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+          id: column
+          width: panelFlick.width
+          spacing: Style.space(12)
+
+          Item {
+            id: header
+            width: parent.width
+            implicitHeight: hero.implicitHeight
+            readonly property bool refreshCursor: root.cursorActive && root.focusSection === "header" && root.headerIndex === 0
+            readonly property bool openTuiCursor: root.cursorActive && root.focusSection === "header" && root.headerIndex === 1
+            function focusHeader(idx) {
+              root.cursorActive = true
+              root.focusSection = "header"
+              root.headerIndex = idx
+            }
+
+            PanelHero {
+              id: hero
+              width: parent.width
+              title: root.heroTitle
+              meta: root.heroMeta
+              detail: vpn.backend !== "" ? vpn.backend : ""
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              iconOpacity: vpn.active || vpn.pausedOnly ? 1.0 : 0.6
+              iconComponent: Component {
+                VpnIcon {
+                  iconSize: Style.font.display
+                  color: vpn.active ? root.foreground : (vpn.pausedOnly ? root.accent : root.dim)
+                  badgeColor: root.urgent
+                  connected: vpn.active
+                  paused: vpn.pausedOnly
+                  crossed: vpn.installed && !vpn.active && !vpn.pausedOnly && vpn.sessions.length === 0
+                  warning: !vpn.installed || vpn.lastError !== ""
+                }
+              }
+
+              trailingControl: Component {
+                Row {
+                  spacing: Style.space(4)
+
+                  PanelActionButton {
+                    iconText: "󰑐"
+                    tooltipText: strings.t("panel.refreshTooltip")
+                    foreground: hero.foreground
+                    fontFamily: hero.fontFamily
+                    bordered: true
+                    enabled: !vpn.refreshing
+                    hasCursor: header.refreshCursor
+                    onHovered: function(on) { if (on) header.focusHeader(0) }
+                    onClicked: vpn.refresh(true)
+                  }
+
+                  PanelActionButton {
+                    iconText: ""
+                    tooltipText: strings.t("panel.openTuiTooltip")
+                    foreground: hero.foreground
+                    fontFamily: hero.fontFamily
+                    bordered: true
+                    hasCursor: header.openTuiCursor
+                    onHovered: function(on) { if (on) header.focusHeader(1) }
+                    onClicked: {
+                      root.close()
+                      vpn.openTui()
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          PlainText {
+            visible: vpn.actionStatus !== "" || vpn.lastError !== ""
+            width: parent.width
+            text: vpn.actionStatus !== "" ? vpn.actionStatus : vpn.lastError
+            color: vpn.lastError !== "" && vpn.actionStatus === "" ? root.urgent : root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
+          BorderSurface {
+            visible: !vpn.installed
+            width: parent.width
+            implicitHeight: missingText.implicitHeight + Style.space(16)
+            color: "transparent"
+            borderSpec: Border.controlSpec("normal", root.foreground, root.urgent)
+            radius: Style.cornerRadius
+
+            PlainText {
+              id: missingText
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.margins: Style.space(10)
+              text: strings.t("panel.missingBinary").arg(vpn.resolvedBin)
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+          }
+
+          PanelSeparator {
+            visible: vpn.installed
+            foreground: root.foreground
+          }
+
+          Column {
+            visible: vpn.installed
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSectionHeader {
+              text: strings.tn("panel.sessionsHeader", vpn.sessions.length).arg(Commons.I18n.formatNumber(vpn.sessions.length))
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            PlainText {
+              visible: vpn.sessions.length === 0
+              width: parent.width
+              text: strings.t("panel.noSessions")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Repeater {
+              model: vpn.sessions
+              SessionRow {
+                required property var modelData
+                required property int index
+                width: parent.width
+                session: modelData
+                rowIndex: index
+              }
+            }
+          }
+
+          PanelSeparator {
+            visible: vpn.installed
+            foreground: root.foreground
+          }
+
+          Column {
+            visible: vpn.installed
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSectionHeader {
+              text: strings.tn("panel.profilesHeader", vpn.configs.length).arg(Commons.I18n.formatNumber(vpn.configs.length))
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            PlainText {
+              visible: vpn.configs.length === 0
+              width: parent.width
+              text: strings.t("panel.noProfiles")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Repeater {
+              model: vpn.configs
+              ProfileRow {
+                required property var modelData
+                required property int index
+                width: parent.width
+                profile: modelData
+                rowIndex: index
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  component SessionRow: CursorSurface {
+    id: sRow
+    property var session: null
+    property int rowIndex: 0
+
+    readonly property var sessionStats: session && vpn.stats ? vpn.stats[session.path] : null
+    readonly property bool isConnected: session && session.statusKind === "Connected"
+    readonly property bool isPaused: session && session.statusKind === "Paused"
+    readonly property bool isErr: session && (session.statusKind === "Error" || session.statusKind === "AuthRequired")
+
+    hasCursor: root.cursorActive && root.focusSection === "sessions" && root.sessionIndex === rowIndex
+    current: isConnected
+    foreground: root.foreground
+    fill: root.hoverFill
+    currentFill: root.selectedFill
+
+    implicitHeight: sLayout.implicitHeight + Style.spacing.rowPaddingX
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      onEntered: {
+        root.cursorActive = true
+        root.focusSection = "sessions"
+        root.sessionIndex = sRow.rowIndex
+      }
+      onClicked: {
+        if (sRow.session && vpn.capabilities.pauseResume && !vpn.busy) {
+          vpn.toggleSessionPause(
+            sRow.session,
+            strings.t("panel.pausingAction").arg(sRow.session.configName),
+            strings.t("panel.resumingAction").arg(sRow.session.configName)
+          )
+        }
+      }
+    }
+
+    RowLayout {
+      id: sLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(8)
+      spacing: Style.space(8)
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(2)
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          PlainText {
+            text: sRow.isConnected ? "●" : (sRow.isPaused ? "◐" : (sRow.isErr ? "✖" : "◌"))
+            color: sRow.isConnected ? root.accent : (sRow.isErr ? root.urgent : root.dim)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          PlainText {
+            Layout.fillWidth: true
+            text: sRow.session ? sRow.session.configName : ""
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+            elide: Text.ElideRight
+          }
+
+          PlainText {
+            visible: sRow.session && sRow.session.device !== ""
+            text: sRow.session ? sRow.session.device : ""
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        PlainText {
+          Layout.fillWidth: true
+          text: {
+            if (!sRow.session) return ""
+            var parts = [sRow.session.status || sRow.session.statusKind]
+            if (sRow.session.connectedTo) parts.push(sRow.session.connectedTo)
+            return parts.join(" · ")
+          }
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+
+        PlainText {
+          visible: sRow.sessionStats !== null && sRow.sessionStats !== undefined
+          Layout.fillWidth: true
+          text: {
+            if (!sRow.sessionStats) return ""
+            var rx = Model.formatBytes(sRow.sessionStats.tunBytesIn || sRow.sessionStats.bytesIn, Commons.I18n.formatNumber)
+            var tx = Model.formatBytes(sRow.sessionStats.tunBytesOut || sRow.sessionStats.bytesOut, Commons.I18n.formatNumber)
+            return "↓ " + rx + "   ↑ " + tx
+          }
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      Row {
+        spacing: Style.space(2)
+        Layout.alignment: Qt.AlignVCenter
+
+        PanelActionButton {
+          visible: vpn.capabilities.pauseResume
+          iconText: sRow.isPaused ? "▶" : "⏸"
+          tooltipText: sRow.isPaused ? strings.t("panel.resumeTooltip") : strings.t("panel.pauseTooltip")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          enabled: !vpn.busy
+          onClicked: {
+            if (!sRow.session) return
+            vpn.toggleSessionPause(
+              sRow.session,
+              strings.t("panel.pausingAction").arg(sRow.session.configName),
+              strings.t("panel.resumingAction").arg(sRow.session.configName)
+            )
+          }
+        }
+
+        PanelActionButton {
+          visible: vpn.capabilities.restart
+          iconText: "↻"
+          tooltipText: strings.t("panel.restartTooltip")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          enabled: !vpn.busy
+          onClicked: {
+            if (!sRow.session) return
+            vpn.restartSession(
+              sRow.session.path || sRow.session.configName,
+              strings.t("panel.restartingAction").arg(sRow.session.configName)
+            )
+          }
+        }
+
+        PanelActionButton {
+          iconText: "✕"
+          tooltipText: strings.t("panel.disconnectTooltip")
+          foreground: root.foreground
+          hoverColor: root.urgent
+          fontFamily: root.fontFamily
+          enabled: !vpn.busy
+          onClicked: {
+            if (!sRow.session) return
+            vpn.disconnectSession(
+              sRow.session.path || sRow.session.configName,
+              strings.t("panel.disconnectingAction").arg(sRow.session.configName)
+            )
+          }
+        }
+      }
+    }
+  }
+
+  component ProfileRow: CursorSurface {
+    id: pRow
+    property var profile: null
+    property int rowIndex: 0
+
+    readonly property bool isActive: root.isProfileActive(profile)
+    readonly property bool isValid: profile && profile.valid !== false
+
+    hasCursor: root.cursorActive && root.focusSection === "profiles" && root.profileIndex === rowIndex
+    current: isActive
+    foreground: root.foreground
+    fill: root.hoverFill
+    currentFill: root.selectedFill
+
+    implicitHeight: pLayout.implicitHeight + Style.spacing.xl
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: pRow.isValid && !vpn.busy ? Qt.PointingHandCursor : Qt.ArrowCursor
+      enabled: pRow.isValid && !vpn.busy
+      onEntered: {
+        root.cursorActive = true
+        root.focusSection = "profiles"
+        root.profileIndex = pRow.rowIndex
+      }
+      onClicked: {
+        if (pRow.profile && pRow.isValid) {
+          vpn.connectProfile(
+            pRow.profile.path || pRow.profile.name,
+            strings.t("panel.connectingAction").arg(pRow.profile.name)
+          )
+        }
+      }
+    }
+
+    RowLayout {
+      id: pLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(8)
+
+      PlainText {
+        text: pRow.isActive ? "●" : "○"
+        color: pRow.isActive ? root.accent : root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          PlainText {
+            Layout.fillWidth: true
+            text: pRow.profile ? pRow.profile.name : ""
+            color: pRow.isValid ? root.foreground : root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: pRow.isActive
+            elide: Text.ElideRight
+          }
+
+          PlainText {
+            visible: pRow.profile && pRow.profile.dco === true
+            text: "[" + strings.t("panel.dcoBadge") + "]"
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+
+          PlainText {
+            visible: !pRow.isValid
+            text: "[" + strings.t("panel.invalidBadge") + "]"
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        PlainText {
+          Layout.fillWidth: true
+          text: {
+            if (!pRow.profile) return ""
+            var uses = strings.tn("panel.usesCount", pRow.profile.useCount).arg(Commons.I18n.formatNumber(pRow.profile.useCount))
+            if (pRow.profile.lastUsed) return uses + " · " + pRow.profile.lastUsed
+            return uses
+          }
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+
+      PlainText {
+        visible: !pRow.isActive && pRow.isValid
+        text: strings.t("panel.connectHint")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      PlainText {
+        visible: pRow.isActive
+        text: strings.t("panel.activeBadge")
+        color: root.accent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+    }
+  }
+}

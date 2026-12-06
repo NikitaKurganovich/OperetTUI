@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Check, lint, and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Rust tests
+        run: cargo test --all-targets
+      - name: Run Omarchy extension model tests
+        run: node --test extensions/omarchy-shell/tests/model.test.mjs
+      - name: Validate Omarchy manifest and entry points
+        run: |
+          jq -e '.schemaVersion == 1 and .id and .entryPoints.barWidget' manifest.json >/dev/null
+          test -f "$(jq -r '.entryPoints.barWidget' manifest.json)"
+          test -z "$(git ls-files -s | awk '$1 == 120000 {print $4}')"
