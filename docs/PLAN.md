@@ -60,10 +60,10 @@ Enable users to import new `.ovpn` configuration profiles, remove unused profile
    - `operettui config rename <TARGET> <NEW_NAME> [--json]`
 3. **Interactive TUI UX (`src/app/`, `src/ui/`)**:
    - Add `ImportModal` state in `App` with fields: `file_path` (supporting `~` home expansion and `Tab` filesystem path completion for directories / `.ovpn` / `.conf` files), `name` (optional override, defaulting to file stem placeholder), `persistent` (default `true`, toggled with `Space`), `tags` (comma-separated), and inline `validation_error`.
-   - Keybindings in `[1] Configs`: `a` / `i` opens the Import Config modal; `x` / `Delete` opens `ConfirmAction::RemoveConfig` (warning when an active session references that profile).
+   - Keybindings in `[3] Configs`: `a` / `i` opens the Import Config modal; `x` / `Delete` opens `ConfirmAction::RemoveConfig` (warning when an active session references that profile).
    - Inside `ImportModal`: `Up`/`Down` cycle fields, `Tab` completes filesystem paths on `file_path` (moves fields elsewhere), `Enter` submits, and `Esc` cancels.
    - Emit `BackendCommand::ImportConfig` / `BackendCommand::RemoveConfig`; on completion display a toast, trigger an immediate refresh, and auto-select the newly imported profile.
-   - Update `[1] Configs` empty state, footer hints, and Help overlay (`?`).
+   - Update `[3] Configs` empty state, footer hints, and Help overlay (`?`).
 4. **Omarchy Shell Bar Extension (`extensions/omarchy-shell/`)**:
    - Add a `+` `PanelActionButton` (shortcut `a`) in the Profiles section header.
    - Launch a desktop file picker (`zenity --file-selection --file-filter="OpenVPN profiles | *.ovpn *.conf"` with `kdialog` fallback) or fall back to an inline `TextField` path + name + persistent toggle form when no GUI chooser is installed.
@@ -72,6 +72,19 @@ Enable users to import new `.ovpn` configuration profiles, remove unused profile
    - Unit tests for `parse_config_import_output`, `ImportModal` validation/completion, and headless `config import`/`remove`/`rename`.
    - Integration tests in `tests/cli_integration.rs` extending the fake `openvpn3` script for `config-import` and `config-remove --force` plus `ratatui::backend::TestBackend` modal render tests.
    - Node tests in `extensions/omarchy-shell/tests/model.test.mjs` for import path/name validation and markup neutralization.
+
+### Milestone A4 — Omarchy Global Keybinding & Quick-Toggle Shortcut
+Add global Hyprland shortcut support for the Omarchy Shell extension (`io.github.nikitakurganovich.operettui`):
+- **Verified conflict-free defaults** (checked against Omarchy's default bindings in `/usr/share/omarchy/default/hypr/bindings/`, where `SUPER + O`, `SUPER + SHIFT + O`, and `SUPER + CTRL + O` are already assigned):
+  - `SUPER + ALT + O`: Toggle the OperetTUI VPN popup/panel (`{ ipc = "io.github.nikitakurganovich.operettui.toggle" }`, or `{ panel = "io.github.nikitakurganovich.operettui" }` when backed by a `panel` entrypoint -> `omarchy-shell shell toggle io.github.nikitakurganovich.operettui`).
+  - `SUPER + CTRL + ALT + O` (optional): Trigger quick connect/disconnect without opening the popup (`{ ipc = "io.github.nikitakurganovich.operettui.quickToggle" }`).
+- **Extension IPC & Panel Wiring (`extensions/omarchy-shell/`)**:
+  - Expose `IpcHandler` methods (`toggle`, `quickToggle`, `refresh`) in `extensions/omarchy-shell/` so Omarchy `bindings.lua` `{ ipc = ... }` actions work cleanly from Hyprland.
+- **Installer Opt-In (`--bind-shortcut`)**:
+  - Extend `install.sh` (`--with-omarchy --bind-shortcut`) and `extensions/omarchy-shell/install.sh` (`--bind-shortcut`) to optionally append an idempotent managed binding block to `~/.config/hypr/bindings.lua`, checking first for any existing `SUPER + ALT + O` collision before writing.
+- **Documentation & Verification**:
+  - Show the active shortcut hint in the plugin header tooltip and README.
+  - Validate Hyprland Lua syntax, check IPC dispatch locally, and verify panel rendering with `omarchy agent look plugin`.
 
 ---
 
@@ -116,3 +129,16 @@ Create `src/openvpn3/community_backend.rs`:
   - Live `bytecount <n>` throughput updates (feeding `SessionStats`)
   - Real-time `log on` streaming into `LogStream`
   - Clean `signal SIGTERM` / `SIGHUP` disconnect & restart lifecycle control
+
+### Milestone B5 — Cross-Platform OpenVPN Installation Scripts & Distribution
+Create companion dependency setup scripts `scripts/install-openvpn.sh` (Linux & macOS) and `scripts/install-openvpn.ps1` (Windows), integrate them with `./install.sh --install-deps`, and ship prebuilt release archives so end users do not need a Rust toolchain or heavy GUI OpenVPN bundles:
+- **Prefer CLI-Only / Headless OpenVPN Installations Where Supported**:
+  - **Linux**: Detect package manager (`pacman`, `apt`, `dnf`, `zypper`) and install the headless `openvpn3` / `openvpn3-linux` CLI + D-Bus service packages from official OpenVPN 3 repositories without desktop NetworkManager GUI plugins, then verify `openvpn3 version` and `net.openvpn.v3.*` D-Bus readiness.
+  - **macOS (`darwin`)**: Prefer CLI-only **Homebrew `openvpn`** (`brew install openvpn`, consumed by Milestone B4 `community_backend.rs`) across Apple Silicon (`/opt/homebrew/opt/openvpn/sbin/openvpn`) and Intel (`/usr/local/opt/openvpn/sbin/openvpn`), avoiding the GUI **OpenVPN Connect** `.dmg` bundle (`--cask openvpn-connect`) unless explicitly requested via `--connect` for Milestone B3 CLI features.
+  - **Windows (`windows`)**: Prefer quiet CLI/service installation via `winget`, `choco`, or MSI properties:
+    - **Community CLI + Service (default)**: Install `OpenVPNTechnologies.OpenVPN` silently with `ADDLOCAL` excluding `OpenVPN.GUI`, keeping `openvpn.exe`, `openvpnserv2.exe`, and `Wintun`/`TAP` drivers only.
+    - **OpenVPN Connect v3 (optional `--connect`)**: Silent install of `OpenVPNTechnologies.OpenVPNConnect` exposing `OpenVPNConnect.exe` CLI and `ovpnconnector.exe` service without requiring interactive GUI onboarding.
+- **Prebuilt Release Binaries for `install.sh` / PowerShell Installer**:
+  - Publish tagged GitHub Release archives (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) so remote installers can download verified prebuilt binaries first and fall back to `cargo build --release` when building from source.
+- **Verification**:
+  - Add `--dry-run` mode on `scripts/install-openvpn.sh` and `scripts/install-openvpn.ps1`, CI shell/PowerShell linting, and post-install `operettui` backend discovery checks.

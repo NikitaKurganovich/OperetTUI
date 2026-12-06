@@ -1,9 +1,9 @@
 .pragma library
 
-var MAX_PAYLOAD_BYTES = 524288
-var MAX_ITEMS = 256
-var MAX_STRING_LEN = 256
-var MAX_ERRORS = 16
+const MAX_PAYLOAD_BYTES = 524288
+const MAX_ITEMS = 256
+const MAX_STRING_LEN = 256
+const MAX_ERRORS = 16
 
 function clampString(value, maxLen) {
   var limit = typeof maxLen === "number" && maxLen > 0 ? maxLen : MAX_STRING_LEN

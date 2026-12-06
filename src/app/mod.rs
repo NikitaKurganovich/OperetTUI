@@ -29,10 +29,10 @@ impl FocusPane {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Configs => Self::Sessions,
             Self::Sessions => Self::Stats,
-            Self::Stats => Self::Logs,
-            Self::Logs => Self::Configs,
+            Self::Stats => Self::Configs,
+            Self::Configs => Self::Logs,
+            Self::Logs => Self::Sessions,
         }
     }
 
@@ -40,10 +40,10 @@ impl FocusPane {
     #[must_use]
     pub const fn prev(self) -> Self {
         match self {
-            Self::Configs => Self::Logs,
-            Self::Sessions => Self::Configs,
+            Self::Sessions => Self::Logs,
             Self::Stats => Self::Sessions,
-            Self::Logs => Self::Stats,
+            Self::Configs => Self::Stats,
+            Self::Logs => Self::Configs,
         }
     }
 
@@ -51,9 +51,9 @@ impl FocusPane {
     #[must_use]
     pub const fn from_digit(digit: char) -> Option<Self> {
         match digit {
-            '1' => Some(Self::Configs),
-            '2' => Some(Self::Sessions),
-            '3' => Some(Self::Stats),
+            '1' => Some(Self::Sessions),
+            '2' => Some(Self::Stats),
+            '3' => Some(Self::Configs),
             '4' => Some(Self::Logs),
             _ => None,
         }
@@ -173,7 +173,7 @@ impl App {
     pub fn new() -> Self {
         Self {
             should_quit: false,
-            focus: FocusPane::Configs,
+            focus: FocusPane::Sessions,
             show_help: false,
             confirm: None,
             openvpn3_version: None,
@@ -859,14 +859,18 @@ mod tests {
     #[test]
     fn cycles_panes_and_handles_number_shortcuts() {
         let mut app = App::new();
-        assert_eq!(app.focus, FocusPane::Configs);
-        app.handle_key(press(KeyCode::Tab));
         assert_eq!(app.focus, FocusPane::Sessions);
+        app.handle_key(press(KeyCode::Tab));
+        assert_eq!(app.focus, FocusPane::Stats);
         app.handle_key(press(KeyCode::Char('4')));
         assert_eq!(app.focus, FocusPane::Logs);
         app.handle_key(press(KeyCode::BackTab));
-        assert_eq!(app.focus, FocusPane::Stats);
+        assert_eq!(app.focus, FocusPane::Configs);
         app.handle_key(press(KeyCode::Char('h')));
+        assert_eq!(app.focus, FocusPane::Stats);
+        app.handle_key(press(KeyCode::Char('3')));
+        assert_eq!(app.focus, FocusPane::Configs);
+        app.handle_key(press(KeyCode::Char('1')));
         assert_eq!(app.focus, FocusPane::Sessions);
     }
 
@@ -891,10 +895,6 @@ mod tests {
         assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/a"));
         assert_eq!(app.selected_session_path.as_deref(), Some("/ses/1"));
 
-        app.handle_key(press(KeyCode::Char('j')));
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/b"));
-
-        app.handle_key(press(KeyCode::Tab));
         let cmds = app.handle_key(press(KeyCode::Char('j')));
         assert_eq!(app.selected_session_path.as_deref(), Some("/ses/2"));
         assert!(cmds.iter().any(|c| matches!(
@@ -903,6 +903,10 @@ mod tests {
                 session_path: Some(p)
             } if p == "/ses/2"
         )));
+
+        app.handle_key(press(KeyCode::Char('3')));
+        app.handle_key(press(KeyCode::Char('j')));
+        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/b"));
 
         // Reorder/insert before Beta: selection stays on /cfg/b and /ses/2
         app.apply_backend_event(

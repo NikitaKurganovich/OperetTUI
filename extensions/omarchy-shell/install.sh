@@ -7,6 +7,8 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 DEST_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
 
 SKIP_CARGO=0
+SYSTEM_INSTALL=0
+PREFIX=""
 ENABLE_PLUGIN=0
 BAR_SECTION=""
 
@@ -15,7 +17,9 @@ usage() {
 Install the OperetTUI Omarchy Shell bar widget plugin locally.
 
 Usage: install.sh [OPTIONS]
-  --skip-cargo-install  Do not run `cargo install --path .`
+  --system              Install operettui binary system-wide into /usr/local/bin (plugin stays per-user)
+  --prefix <DIR>        Install operettui binary into <DIR>/bin (default: ~/.local)
+  --skip-cargo-install  Do not build or install the operettui Rust binary
   --enable              Enable the widget in Omarchy after installation
   --section <SECTION>   Bar section when used with --enable (left|centerBegin|center|centerEnd|tray|right)
   -h, --help            Show this help message
@@ -24,6 +28,15 @@ USAGE
 
 while (( $# > 0 )); do
   case "$1" in
+    --system)
+      SYSTEM_INSTALL=1
+      shift
+      ;;
+    --prefix)
+      [[ $# -ge 2 ]] || { echo "missing value for --prefix" >&2; exit 1; }
+      PREFIX="$2"
+      shift 2
+      ;;
     --skip-cargo-install)
       SKIP_CARGO=1
       shift
@@ -49,9 +62,19 @@ while (( $# > 0 )); do
   esac
 done
 
+if (( SYSTEM_INSTALL )) && [[ -n "$PREFIX" ]]; then
+  echo "error: --system and --prefix cannot be used together" >&2
+  exit 1
+fi
+
 if (( ! SKIP_CARGO )); then
-  echo "Installing operettui binary with cargo..."
-  cargo install --path "$REPO_ROOT"
+  INSTALLER_ARGS=()
+  if (( SYSTEM_INSTALL )); then
+    INSTALLER_ARGS+=(--system)
+  elif [[ -n "$PREFIX" ]]; then
+    INSTALLER_ARGS+=(--prefix "$PREFIX")
+  fi
+  "$REPO_ROOT/install.sh" "${INSTALLER_ARGS[@]}"
 fi
 
 STAGE_DIR="$(mktemp -d)"

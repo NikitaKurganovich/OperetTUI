@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
@@ -11,10 +11,19 @@ use crate::openvpn3::models::SessionStatusKind;
 use crate::ui::format::{format_bytes, format_count, format_rate};
 use crate::ui::theme;
 
+const MIN_TERMINAL_WIDTH: u16 = 40;
+const MIN_TERMINAL_HEIGHT: u16 = 10;
+const MIN_FULL_BODY_HEIGHT: u16 = 14;
+
 /// Renders the entire `OperetTUI` interface into the current terminal frame.
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
+        render_too_small(frame, area);
         return;
     }
 
@@ -29,25 +38,39 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     render_header(frame, root[0], app);
 
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(root[1]);
+    let body = root[1];
+    if body.height < MIN_FULL_BODY_HEIGHT {
+        let short_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(1)])
+            .split(body);
+        let top_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(short_rows[0]);
+        render_sessions_pane(frame, top_cols[0], app);
+        render_details_pane(frame, top_cols[1], app);
+        render_collapsed_notice(frame, short_rows[1], app);
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(body);
+        let top_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(rows[0]);
+        let bottom_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .split(rows[1]);
 
-    let left_panes = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(columns[0]);
+        render_sessions_pane(frame, top_cols[0], app);
+        render_details_pane(frame, top_cols[1], app);
+        render_configs_pane(frame, bottom_cols[0], app);
+        render_logs_pane(frame, bottom_cols[1], app);
+    }
 
-    let right_panes = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(columns[1]);
-
-    render_configs_pane(frame, left_panes[0], app);
-    render_sessions_pane(frame, left_panes[1], app);
-    render_details_pane(frame, right_panes[0], app);
-    render_logs_pane(frame, right_panes[1], app);
     render_footer(frame, root[2], app);
 
     if let Some(confirm) = &app.confirm {
@@ -55,6 +78,47 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     } else if app.show_help {
         render_help_modal(frame, area);
     }
+}
+
+fn render_too_small(frame: &mut Frame<'_>, area: Rect) {
+    let msg_height = area.height.min(2);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(msg_height),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    let mut lines = vec![Line::from(Span::styled(
+        "Terminal too small",
+        theme::HEADER_APP,
+    ))];
+    if area.height >= 2 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Size: {}x{} (min {}x{})",
+                area.width, area.height, MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT
+            ),
+            theme::MUTED,
+        )));
+    }
+    let notice = Paragraph::new(lines)
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(notice, vertical[1]);
+}
+
+fn render_collapsed_notice(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let style = if matches!(app.focus, FocusPane::Configs | FocusPane::Logs) {
+        theme::MODAL_BORDER
+    } else {
+        theme::MUTED
+    };
+    let text =
+        Paragraph::new(" [3] Configs & [4] Logs collapsed — resize taller (16+ rows) to expand")
+            .style(style);
+    frame.render_widget(text, area);
 }
 
 fn pane_block(title: String, focused: bool) -> Block<'static> {
@@ -117,7 +181,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let focused = app.focus == FocusPane::Configs;
-    let block = pane_block(format!(" [1] Configs ({}) ", app.configs.len()), focused);
+    let block = pane_block(format!(" [3] Configs ({}) ", app.configs.len()), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -199,7 +263,7 @@ fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let focused = app.focus == FocusPane::Sessions;
-    let block = pane_block(format!(" [2] Sessions ({}) ", app.sessions.len()), focused);
+    let block = pane_block(format!(" [1] Sessions ({}) ", app.sessions.len()), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -209,7 +273,7 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     if app.sessions.is_empty() {
         let empty = Paragraph::new(
-            "No active VPN sessions.\nSelect a profile in [1] Configs and press Enter or 's' to connect.",
+            "No active VPN sessions.\nSelect a profile in [3] Configs and press Enter or 's' to connect.",
         )
         .style(theme::MUTED)
         .wrap(Wrap { trim: false });
@@ -259,7 +323,7 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let focused = app.focus == FocusPane::Stats;
-    let block = pane_block(" [3] Details & Stats ".to_string(), focused);
+    let block = pane_block(" [2] Details & Stats ".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -426,7 +490,7 @@ fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Press Enter or 's' in [1] Configs to start a session.",
+            "Press Enter or 's' in [3] Configs to start a session.",
             theme::MUTED,
         )));
     } else {
@@ -589,7 +653,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
         help_line("Tab / Shift+Tab / h / l", "Cycle active pane"),
         help_line(
             "1 / 2 / 3 / 4",
-            "Jump directly to Configs / Sessions / Stats / Logs",
+            "Jump directly to Sessions / Stats / Configs / Logs",
         ),
         help_line("j / k / Up / Down", "Move selection or scroll logs"),
         help_line(

@@ -11,8 +11,11 @@ const modelPath = path.resolve(__dirname, "../Model.js");
 function loadModel() {
   const raw = fs.readFileSync(modelPath, "utf8").replace(/^\s*\.pragma\s+library\s*/m, "");
   const context = vm.createContext({});
-  vm.runInContext(raw, context, { filename: "Model.js" });
-  return context;
+  return vm.runInContext(
+    `${raw}\n;({ MAX_PAYLOAD_BYTES, MAX_ITEMS, MAX_STRING_LEN, MAX_ERRORS, clampString, neutralizeMarkup, isValidBinaryName, toSafeNumber, normalizeConfig, normalizeSession, normalizeStats, normalizeCapabilities, parseStatusPayload, formatBytes, pickQuickToggleAction, summarizeTooltip });`,
+    context,
+    { filename: "Model.js" },
+  );
 }
 
 const Model = loadModel();

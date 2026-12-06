@@ -269,8 +269,10 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
         .expect("draw empty");
     let text = buffer_text(&terminal);
     assert!(text.contains("OperetTUI"));
-    assert!(text.contains("[1] Configs (0)"));
-    assert!(text.contains("[2] Sessions (0)"));
+    assert!(text.contains("[1] Sessions (0)"));
+    assert!(text.contains("[2] Details & Stats"));
+    assert!(text.contains("[3] Configs (0)"));
+    assert!(text.contains("[4] Logs"));
     assert!(text.contains("No configuration profiles found"));
 
     // 2. Populated state
@@ -372,6 +374,30 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
     narrow_terminal
         .draw(|f| operettui::ui::render(f, &app))
         .expect("draw narrow terminal without panic");
+
+    // 6. Short terminal collapses bottom panes while preserving Sessions & Details
+    let short_backend = TestBackend::new(80, 14);
+    let mut short_terminal = Terminal::new(short_backend).expect("short terminal");
+    short_terminal
+        .draw(|f| operettui::ui::render(f, &app))
+        .expect("draw short terminal");
+    let short_text = buffer_text(&short_terminal);
+    assert!(short_text.contains("[1] Sessions (1)"));
+    assert!(short_text.contains("[2] Details & Stats"));
+    assert!(short_text.contains("[3] Configs & [4] Logs collapsed"));
+    assert!(!short_text.contains("[3] Configs (1)"));
+    assert!(!short_text.contains("[4] Logs (RackNerd)"));
+
+    // 7. Tiny terminal displays too-small notice cleanly
+    let tiny_backend = TestBackend::new(36, 8);
+    let mut tiny_terminal = Terminal::new(tiny_backend).expect("tiny terminal");
+    tiny_terminal
+        .draw(|f| operettui::ui::render(f, &app))
+        .expect("draw tiny terminal");
+    let tiny_text = buffer_text(&tiny_terminal);
+    assert!(tiny_text.contains("Terminal too small"));
+    assert!(tiny_text.contains("min 40x10"));
+    assert!(!tiny_text.contains("[1] Sessions"));
 }
 
 #[tokio::test]

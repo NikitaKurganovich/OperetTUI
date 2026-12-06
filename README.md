@@ -19,6 +19,34 @@ A terminal user interface (TUI) and headless CLI for managing [OpenVPN 3 Linux](
 - **Linux** with `openvpn3` CLI (`openvpn3-linux`) installed and running D-Bus services (`net.openvpn.v3.*`).
 - **Rust toolchain** `1.88+` (Edition 2024).
 
+## Installation
+
+### Quick Install (Linux)
+
+Install `operettui` from source into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NikitaKurganovich/OperetTUI/main/install.sh | bash
+```
+
+Install system-wide into `/usr/local/bin` (recommended when launching from desktop/shell services such as Omarchy Shell, where user-local directories like `~/.cargo/bin` or `~/.local/bin` may not be in default `PATH`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NikitaKurganovich/OperetTUI/main/install.sh | bash -s -- --system
+```
+
+You can also include and enable the Omarchy Shell bar widget in one step, or install a specific branch/tag or custom prefix:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/NikitaKurganovich/OperetTUI/main/install.sh | bash -s -- --system --with-omarchy --enable --section right
+curl -fsSL https://raw.githubusercontent.com/NikitaKurganovich/OperetTUI/main/install.sh | bash -s -- --prefix "$HOME/.local" --ref main
+```
+
+> **How installation works**:
+> - `install.sh` compiles the release binary as the current user (`cargo build --release --locked`) and installs only the resulting executable into `--prefix <DIR>/bin` (default `~/.local/bin`) or `/usr/local/bin` (`--system`, prompting for `sudo` only during binary copy).
+> - Running `cargo install --path .` installs only the Rust binary into `${CARGO_HOME:-$HOME/.cargo}/bin`.
+> - Third-party Omarchy Shell plugins are always installed per-user into `~/.config/omarchy/plugins/io.github.nikitakurganovich.operettui` regardless of `--system` for the Rust binary.
+
 ## Build & Run
 
 ```bash
@@ -62,23 +90,28 @@ omarchy plugin add https://github.com/NikitaKurganovich/OperetTUI.git --enable
 ### Install Locally from This Checkout
 
 ```bash
-./extensions/omarchy-shell/install.sh --enable --section right
+./install.sh --system --with-omarchy --enable --section right
 ```
 
-Pass `--skip-cargo-install` if `operettui` is already installed on `PATH`.
+Or invoke the plugin installer directly (accepts `--system`, `--prefix <DIR>`, or `--skip-cargo-install` if `operettui` is already on `PATH`; the plugin itself installs per-user into `~/.config/omarchy/plugins/io.github.nikitakurganovich.operettui`):
 
-### Bar & Popup Controls
+```bash
+./extensions/omarchy-shell/install.sh --system --enable --section right
+```
+
+### Bar, Popup & Shortcut Controls
 
 - **Bar Left Click**: Open keyboard-navigable VPN popup (`j`/`k`/arrows, `Enter`/`Space`, `p` pause/resume, `R` restart, `d` disconnect, `r` refresh, `o` open OperetTUI, `Esc` close)
 - **Bar Right Click**: Quick toggle (disconnect active session, resume paused session, or connect most recently used profile)
 - **Bar Middle Click**: Refresh VPN status immediately
+- **Global Shortcut (Planned — [Milestone A4](docs/PLAN.md))**: `SUPER + ALT + O` to toggle the VPN popup (`SUPER + CTRL + ALT + O` for quick-toggle) — verified conflict-free against Omarchy's built-in `SUPER + O`, `SUPER + SHIFT + O`, and `SUPER + CTRL + O` bindings, with `--bind-shortcut` installer support tracked in Milestone A4.
 
 ## Keybindings (TUI)
 
 | Key | Scope | Action |
 | --- | --- | --- |
 | `Tab` / `Shift+Tab` / `h` / `l` | Global | Cycle active pane |
-| `1` / `2` / `3` / `4` | Global | Focus Configs / Sessions / Details & Stats / Logs |
+| `1` / `2` / `3` / `4` | Global | Focus Sessions / Details & Stats / Configs / Logs |
 | `j` / `k` / `↑` / `↓` | List / Logs | Move selection or scroll logs |
 | `g` / `G` / `PgUp` / `PgDn` | List / Logs | Jump to top/bottom or page logs |
 | `r` | Global | Refresh configs, sessions, and stats immediately |
@@ -95,6 +128,7 @@ Pass `--skip-cargo-install` if `operettui` is already installed on `PATH`.
 
 ```text
 .
+├── install.sh                      # Remote & local binary installer (user ~/.local/bin or --system)
 ├── manifest.json                   # Omarchy Shell plugin manifest (bar-widget)
 ├── docs/
 │   └── PLAN.md                     # Cross-platform (macOS/Windows) & Omarchy roadmap
