@@ -228,6 +228,28 @@ fn dispatch_commands(
                     });
                 });
             }
+            BackendCommand::ImportConfig { request } => {
+                let backend = Arc::clone(backend);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = backend.import_config(&request).await;
+                    let _ = tx.send(BackendEvent::ConfigImported { result });
+                });
+            }
+            BackendCommand::RemoveConfig {
+                config_path,
+                config_name,
+            } => {
+                let backend = Arc::clone(backend);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = backend.remove_config(&config_path).await;
+                    let _ = tx.send(BackendEvent::ActionFinished {
+                        description: format!("Remove {config_name}"),
+                        result,
+                    });
+                });
+            }
             BackendCommand::AttachLogs { session_path } => {
                 if let Some((current_path, handle)) = active_log_task.as_ref()
                     && session_path.as_deref() == Some(current_path.as_str())

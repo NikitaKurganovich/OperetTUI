@@ -37,8 +37,8 @@ This document captures the architectural decisions and milestone roadmap for **O
   - `PlainText.qml` & `i18n/en.json`: `Text.PlainText` enforcement on all dynamic labels and live `Commons.Translations` support.
   - `install.sh` & `tests/model.test.mjs`: installer script + Node unit/XSS regression test suite.
 
-### Milestone A3 — Add / Import & Manage Configuration Profiles (Next)
-Enable users to import new `.ovpn` configuration profiles, remove unused profiles, and manage basic profile metadata across the TUI, headless CLI, and Omarchy Shell extension:
+### Milestone A3 — Add / Import & Manage Configuration Profiles (Completed)
+Enable users to import new `.ovpn` configuration profiles, remove unused profiles, and manage basic profile metadata across the TUI, headless CLI, and Omarchy Shell extension, alongside remote upgrade and built-in update checks:
 
 1. **Backend Trait & Models (`src/openvpn3/`)**:
    - **Models (`src/openvpn3/models.rs`)**:
@@ -72,8 +72,10 @@ Enable users to import new `.ovpn` configuration profiles, remove unused profile
    - Unit tests for `parse_config_import_output`, `ImportModal` validation/completion, and headless `config import`/`remove`/`rename`.
    - Integration tests in `tests/cli_integration.rs` extending the fake `openvpn3` script for `config-import` and `config-remove --force` plus `ratatui::backend::TestBackend` modal render tests.
    - Node tests in `extensions/omarchy-shell/tests/model.test.mjs` for import path/name validation and markup neutralization.
+6. **Installer Upgrade Support & Built-in Update Check**:
+   - Embedded build commit metadata (`build.rs`), `operettui update [--check] [--force] [--with-omarchy] [--json]` (`src/update.rs`), and `--upgrade` / `--check` / `--force` support with atomic replacement in `install.sh` and `extensions/omarchy-shell/install.sh`, verified by `tests/install_scripts.sh`.
 
-### Milestone A4 — Omarchy Global Keybinding & Quick-Toggle Shortcut
+### Milestone A4 — Omarchy Global Keybinding & Quick-Toggle Shortcut (Next)
 Add global Hyprland shortcut support for the Omarchy Shell extension (`io.github.nikitakurganovich.operettui`):
 - **Verified conflict-free defaults** (checked against Omarchy's default bindings in `/usr/share/omarchy/default/hypr/bindings/`, where `SUPER + O`, `SUPER + SHIFT + O`, and `SUPER + CTRL + O` are already assigned):
   - `SUPER + ALT + O`: Toggle the OperetTUI VPN popup/panel (`{ ipc = "io.github.nikitakurganovich.operettui.toggle" }`, or `{ panel = "io.github.nikitakurganovich.operettui" }` when backed by a `panel` entrypoint -> `omarchy-shell shell toggle io.github.nikitakurganovich.operettui`).

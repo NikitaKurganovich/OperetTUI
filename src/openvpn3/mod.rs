@@ -1,15 +1,32 @@
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::error::Result;
 use crate::openvpn3::models::{
-    BackendCapabilities, ConfigProfile, LogEntry, Session, SessionAction, SessionStats,
+    BackendCapabilities, ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session,
+    SessionAction, SessionStats,
 };
 
 pub mod cli_backend;
 pub mod models;
 pub mod parser;
+
+/// Expands a leading `~` or `~/...` component using `$HOME`.
+#[must_use]
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        if rest.as_os_str().is_empty() {
+            return PathBuf::from(home);
+        }
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
 
 /// Asynchronous stream of log entries for an attached `OpenVPN` 3 session.
 ///
@@ -52,4 +69,7 @@ pub trait OpenVpn3Backend: Send + Sync {
     async fn start_session(&self, config_path: &str) -> Result<String>;
     async fn manage_session(&self, session_path: &str, action: SessionAction) -> Result<String>;
     async fn stream_logs(&self, session_path: &str, log_level: u8) -> Result<LogStream>;
+    async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig>;
+    async fn remove_config(&self, config_path: &str) -> Result<String>;
+    async fn rename_config(&self, config_path: &str, new_name: &str) -> Result<String>;
 }

@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 
 use futures::future::join_all;
 
-use crate::cli::Commands;
+use crate::cli::{Commands, ConfigCommands};
 use crate::error::{Error, Result};
 use crate::openvpn3::OpenVpn3Backend;
-use crate::openvpn3::models::{CommandOutcome, SessionAction, SessionStatusKind, StatusSnapshot};
+use crate::openvpn3::models::{
+    CommandOutcome, ImportConfigRequest, SessionAction, SessionStatusKind, StatusSnapshot,
+};
+use crate::update::UpdateOptions;
 
 const CONFIG_DBUS_PREFIX: &str = "/net/openvpn/v3/configuration/";
 const SESSION_DBUS_PREFIX: &str = "/net/openvpn/v3/sessions/";
@@ -173,6 +176,70 @@ pub async fn execute_subcommand(
         Commands::Restart { target, json } => {
             run_manage_subcommand(backend, &target, SessionAction::Restart, json).await
         }
+        Commands::Config { command } => execute_config_subcommand(backend, command).await,
+        Commands::Update {
+            check,
+            repo,
+            git_ref,
+            force,
+            with_omarchy,
+            git_bin,
+            json,
+        } => {
+            crate::update::execute_update(UpdateOptions {
+                check_only: check,
+                repo,
+                git_ref,
+                force,
+                with_omarchy,
+                git_bin,
+                json,
+            })
+            .await
+        }
+    }
+}
+
+async fn execute_config_subcommand(
+    backend: &dyn OpenVpn3Backend,
+    command: ConfigCommands,
+) -> Result<String> {
+    match command {
+        ConfigCommands::Import {
+            file,
+            name,
+            ephemeral,
+            tags,
+            json,
+        } => {
+            let req = ImportConfigRequest {
+                file_path: file,
+                name,
+                persistent: !ephemeral,
+                tags,
+            };
+            let imported = backend.import_config(&req).await?;
+            format_outcome(
+                "config-import",
+                imported.path,
+                format!("Imported configuration `{}`", imported.name),
+                json,
+            )
+        }
+        ConfigCommands::Remove { target, json } => {
+            let config_path = resolve_config_path(backend, &target).await?;
+            let message = backend.remove_config(&config_path).await?;
+            format_outcome("config-remove", config_path, message, json)
+        }
+        ConfigCommands::Rename {
+            target,
+            new_name,
+            json,
+        } => {
+            let config_path = resolve_config_path(backend, &target).await?;
+            let message = backend.rename_config(&config_path, &new_name).await?;
+            format_outcome("config-rename", config_path, message, json)
+        }
     }
 }
 
@@ -300,7 +367,9 @@ mod tests {
 
     use super::*;
     use crate::openvpn3::LogStream;
-    use crate::openvpn3::models::{BackendCapabilities, ConfigProfile, Session, SessionStats};
+    use crate::openvpn3::models::{
+        BackendCapabilities, ConfigProfile, ImportedConfig, Session, SessionStats,
+    };
 
     struct MockBackend {
         missing: bool,
@@ -372,6 +441,9 @@ mod tests {
                 session_stats: true,
                 multi_session: true,
                 live_logs: true,
+                import_config: true,
+                remove_config: true,
+                manage_config: true,
             }
         }
 
@@ -436,6 +508,42 @@ mod tests {
 
         async fn stream_logs(&self, _session_path: &str, _log_level: u8) -> Result<LogStream> {
             unreachable!("not used in headless tests")
+        }
+
+        async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {
+            self.calls.lock().expect("lock").push(format!(
+                "import:{}:{}:{}",
+                req.file_path.display(),
+                req.persistent,
+                req.tags.join(",")
+            ));
+            let name = req.name.clone().unwrap_or_else(|| {
+                req.file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported")
+                    .to_string()
+            });
+            Ok(ImportedConfig {
+                path: "/net/openvpn/v3/configuration/c_new".to_string(),
+                name,
+            })
+        }
+
+        async fn remove_config(&self, config_path: &str) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("remove:{config_path}"));
+            Ok("Removed".to_string())
+        }
+
+        async fn rename_config(&self, config_path: &str, new_name: &str) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("rename:{config_path}:{new_name}"));
+            Ok("Renamed".to_string())
         }
     }
 
@@ -533,5 +641,94 @@ mod tests {
             .await
             .expect_err("binary missing propagates");
         assert!(matches!(err, Error::BinaryNotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn executes_config_import_remove_and_rename_subcommands() {
+        let backend = MockBackend::sample();
+
+        let import_out = execute_subcommand(
+            &backend,
+            Commands::Config {
+                command: ConfigCommands::Import {
+                    file: std::path::PathBuf::from("/tmp/corp.ovpn"),
+                    name: Some("CorpVPN".to_string()),
+                    ephemeral: false,
+                    tags: vec!["work".to_string()],
+                    json: true,
+                },
+            },
+        )
+        .await
+        .expect("import json");
+        let parsed_import: CommandOutcome =
+            serde_json::from_str(&import_out).expect("import outcome");
+        assert!(parsed_import.ok);
+        assert_eq!(parsed_import.action, "config-import");
+        assert_eq!(parsed_import.target, "/net/openvpn/v3/configuration/c_new");
+        assert!(parsed_import.message.contains("CorpVPN"));
+
+        let eph_out = execute_subcommand(
+            &backend,
+            Commands::Config {
+                command: ConfigCommands::Import {
+                    file: std::path::PathBuf::from("/tmp/guest.ovpn"),
+                    name: None,
+                    ephemeral: true,
+                    tags: Vec::new(),
+                    json: false,
+                },
+            },
+        )
+        .await
+        .expect("ephemeral import text");
+        assert!(eph_out.contains("guest"));
+
+        let remove_out = execute_subcommand(
+            &backend,
+            Commands::Config {
+                command: ConfigCommands::Remove {
+                    target: "RackNerd".to_string(),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .expect("remove json");
+        let parsed_remove: CommandOutcome =
+            serde_json::from_str(&remove_out).expect("remove outcome");
+        assert_eq!(parsed_remove.action, "config-remove");
+        assert_eq!(parsed_remove.target, "/net/openvpn/v3/configuration/c1");
+
+        let rename_out = execute_subcommand(
+            &backend,
+            Commands::Config {
+                command: ConfigCommands::Rename {
+                    target: "/net/openvpn/v3/configuration/c2".to_string(),
+                    new_name: "HQ".to_string(),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .expect("rename json");
+        let parsed_rename: CommandOutcome =
+            serde_json::from_str(&rename_out).expect("rename outcome");
+        assert_eq!(parsed_rename.action, "config-rename");
+        assert_eq!(parsed_rename.target, "/net/openvpn/v3/configuration/c2");
+
+        let calls = backend.calls.lock().expect("calls lock");
+        assert!(calls.iter().any(|c| c == "import:/tmp/corp.ovpn:true:work"));
+        assert!(calls.iter().any(|c| c == "import:/tmp/guest.ovpn:false:"));
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "remove:/net/openvpn/v3/configuration/c1")
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "rename:/net/openvpn/v3/configuration/c2:HQ")
+        );
     }
 }

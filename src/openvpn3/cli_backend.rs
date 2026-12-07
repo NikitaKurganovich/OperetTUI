@@ -1,5 +1,6 @@
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -10,13 +11,14 @@ use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::openvpn3::models::{
-    BackendCapabilities, ConfigProfile, Session, SessionAction, SessionStats,
+    BackendCapabilities, ConfigProfile, ImportConfigRequest, ImportedConfig, Session,
+    SessionAction, SessionStats,
 };
 use crate::openvpn3::parser::{
-    parse_configs_json, parse_log_line, parse_session_stats_json, parse_sessions_list,
-    parse_version_output,
+    parse_config_import_output, parse_configs_json, parse_log_line, parse_session_stats_json,
+    parse_sessions_list, parse_version_output,
 };
-use crate::openvpn3::{LogStream, OpenVpn3Backend};
+use crate::openvpn3::{LogStream, OpenVpn3Backend, expand_tilde_path};
 
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,8 +57,13 @@ impl CliBackend {
         }
     }
 
-    async fn run_command(&self, args: &[&str], timeout: Duration) -> Result<String> {
-        let command_desc = format!("{} {}", self.binary.display(), args.join(" "));
+    async fn run_command<S: AsRef<OsStr>>(&self, args: &[S], timeout: Duration) -> Result<String> {
+        let joined_args = args
+            .iter()
+            .map(|a| a.as_ref().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command_desc = format!("{} {joined_args}", self.binary.display());
         let child = Command::new(&self.binary)
             .args(args)
             .stdin(Stdio::null())
@@ -116,6 +123,9 @@ impl OpenVpn3Backend for CliBackend {
             session_stats: true,
             multi_session: true,
             live_logs: true,
+            import_config: true,
+            remove_config: true,
+            manage_config: true,
         }
     }
 
@@ -250,4 +260,150 @@ impl OpenVpn3Backend for CliBackend {
 
         Ok(LogStream::new(rx, task))
     }
+
+    async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {
+        let expanded = expand_tilde_path(&req.file_path);
+        if expanded.as_os_str().is_empty() {
+            return Err(Error::InvalidInput(
+                "configuration file path cannot be empty".to_string(),
+            ));
+        }
+
+        let path_for_check = expanded.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let meta = std::fs::metadata(&path_for_check).map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    Error::InvalidInput(format!(
+                        "configuration file not found: {}",
+                        path_for_check.display()
+                    ))
+                } else {
+                    Error::InvalidInput(format!(
+                        "cannot access configuration file `{}`: {err}",
+                        path_for_check.display()
+                    ))
+                }
+            })?;
+            if !meta.is_file() {
+                return Err(Error::InvalidInput(format!(
+                    "configuration path is not a regular file: {}",
+                    path_for_check.display()
+                )));
+            }
+            std::fs::File::open(&path_for_check).map_err(|err| {
+                Error::InvalidInput(format!(
+                    "configuration file is not readable `{}`: {err}",
+                    path_for_check.display()
+                ))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| Error::Io(std::io::Error::other(err)))??;
+
+        let validated_name = match req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => Some(validate_cli_arg("profile name", name)?),
+            None => None,
+        };
+
+        let mut validated_tags = Vec::new();
+        for raw_tag in &req.tags {
+            let trimmed = raw_tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validated_tags.push(validate_cli_arg("tag", trimmed)?);
+        }
+
+        let safe_path = if expanded.to_string_lossy().starts_with('-') {
+            Path::new(".").join(&expanded)
+        } else {
+            expanded.clone()
+        };
+
+        let mut args: Vec<OsString> = vec![
+            OsString::from("config-import"),
+            OsString::from("--config"),
+            safe_path.into_os_string(),
+        ];
+        if let Some(name) = validated_name {
+            args.push(OsString::from("--name"));
+            args.push(OsString::from(name));
+        }
+        if req.persistent {
+            args.push(OsString::from("--persistent"));
+        }
+        for tag in &validated_tags {
+            args.push(OsString::from("--tag"));
+            args.push(OsString::from(tag));
+        }
+
+        let stdout = self.run_command(&args, self.action_timeout).await?;
+        let path = parse_config_import_output(&stdout)?;
+
+        let effective_name = validated_name.map_or_else(
+            || {
+                expanded
+                    .file_stem()
+                    .or_else(|| expanded.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| expanded.display().to_string(), str::to_string)
+            },
+            str::to_string,
+        );
+
+        Ok(ImportedConfig {
+            path,
+            name: effective_name,
+        })
+    }
+
+    async fn remove_config(&self, config_path: &str) -> Result<String> {
+        let trimmed_path = validate_cli_arg("configuration path", config_path)?;
+        let stdout = self
+            .run_command(
+                &["config-remove", "--path", trimmed_path, "--force"],
+                self.action_timeout,
+            )
+            .await?;
+        Ok(stdout.trim().to_string())
+    }
+
+    async fn rename_config(&self, config_path: &str, new_name: &str) -> Result<String> {
+        let trimmed_path = validate_cli_arg("configuration path", config_path)?;
+        let trimmed_name = validate_cli_arg("new profile name", new_name)?;
+        let stdout = self
+            .run_command(
+                &[
+                    "config-manage",
+                    "--path",
+                    trimmed_path,
+                    "--rename",
+                    trimmed_name,
+                ],
+                self.action_timeout,
+            )
+            .await?;
+        Ok(stdout.trim().to_string())
+    }
+}
+
+fn validate_cli_arg<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidInput(format!("{label} cannot be empty")));
+    }
+    if trimmed.starts_with('-') {
+        return Err(Error::InvalidInput(format!(
+            "invalid {label} `{trimmed}`: must not start with `-`"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::InvalidInput(format!(
+            "invalid {label}: control characters are not allowed"
+        )));
+    }
+    Ok(trimmed)
 }

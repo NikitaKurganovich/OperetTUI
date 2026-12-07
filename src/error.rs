@@ -35,6 +35,10 @@ pub enum Error {
         matches: usize,
     },
 
+    /// User-provided input, path, or argument failed validation.
+    #[error("{0}")]
+    InvalidInput(String),
+
     /// Underlying I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

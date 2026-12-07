@@ -10,7 +10,7 @@ const MAX_LOG_LEVEL: u8 = 6;
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "operettui",
-    version,
+    version = crate::update::CLAP_VERSION,
     about = "A TUI and CLI for the OpenVPN 3 Linux command-line tool"
 )]
 pub struct Cli {
@@ -101,6 +101,95 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Import, remove, or rename configuration profiles.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
+    /// Check for updates or upgrade `OperetTUI` from GitHub.
+    Update {
+        /// Only check if a newer commit is available without modifying files.
+        #[arg(long)]
+        check: bool,
+        /// GitHub repository (`OWNER/NAME`) or git URL to check/upgrade from.
+        #[arg(
+            long,
+            default_value = crate::update::DEFAULT_REPO,
+            env = "OPERETTUI_REPO"
+        )]
+        repo: String,
+        /// Branch, tag, or commit to check/upgrade against.
+        #[arg(
+            long = "ref",
+            default_value = crate::update::DEFAULT_REF,
+            env = "OPERETTUI_REF"
+        )]
+        git_ref: String,
+        /// Reinstall even when already on the target commit.
+        #[arg(long)]
+        force: bool,
+        /// Also upgrade the Omarchy Shell bar widget plugin.
+        #[arg(long = "with-omarchy")]
+        with_omarchy: bool,
+        /// Override git executable (primarily for testing).
+        #[arg(long = "git-bin", default_value = "git", hide = true)]
+        git_bin: PathBuf,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands under `operettui config`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ConfigCommands {
+    /// Import an `.ovpn` configuration profile.
+    Import {
+        /// Path to the `.ovpn` or `.conf` configuration file.
+        file: PathBuf,
+        /// Override profile name (defaults to file stem).
+        #[arg(long)]
+        name: Option<String>,
+        /// Import without `--persistent` (ephemeral until service restart).
+        #[arg(long)]
+        ephemeral: bool,
+        /// Tag to attach to the imported profile (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an imported configuration profile.
+    Remove {
+        /// Configuration D-Bus path or profile name.
+        target: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an imported configuration profile.
+    Rename {
+        /// Configuration D-Bus path or profile name.
+        target: String,
+        /// New profile name.
+        new_name: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl ConfigCommands {
+    /// Returns whether the config subcommand was invoked with `--json`.
+    #[must_use]
+    pub const fn wants_json(&self) -> bool {
+        match self {
+            Self::Import { json, .. } | Self::Remove { json, .. } | Self::Rename { json, .. } => {
+                *json
+            }
+        }
+    }
 }
 
 impl Commands {
@@ -113,7 +202,9 @@ impl Commands {
             | Self::Disconnect { json, .. }
             | Self::Pause { json, .. }
             | Self::Resume { json, .. }
-            | Self::Restart { json, .. } => *json,
+            | Self::Restart { json, .. }
+            | Self::Update { json, .. } => *json,
+            Self::Config { command } => command.wants_json(),
         }
     }
 }
@@ -233,5 +324,85 @@ mod tests {
                 json: true
             })
         );
+    }
+
+    #[test]
+    fn parses_config_and_update_subcommands() {
+        let import_cli = Cli::try_parse_from([
+            "operettui",
+            "config",
+            "import",
+            "/tmp/office.ovpn",
+            "--name",
+            "Office",
+            "--ephemeral",
+            "--tag",
+            "corp",
+            "--tag",
+            "eu",
+            "--json",
+        ])
+        .expect("config import parses");
+        assert_eq!(
+            import_cli.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Import {
+                    file: PathBuf::from("/tmp/office.ovpn"),
+                    name: Some("Office".to_string()),
+                    ephemeral: true,
+                    tags: vec!["corp".to_string(), "eu".to_string()],
+                    json: true,
+                }
+            })
+        );
+        assert!(
+            import_cli
+                .command
+                .as_ref()
+                .is_some_and(Commands::wants_json)
+        );
+
+        let remove_cli = Cli::try_parse_from(["operettui", "config", "remove", "Office", "--json"])
+            .expect("config remove parses");
+        assert_eq!(
+            remove_cli.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Remove {
+                    target: "Office".to_string(),
+                    json: true,
+                }
+            })
+        );
+
+        let rename_cli = Cli::try_parse_from([
+            "operettui",
+            "config",
+            "rename",
+            "Office",
+            "WorkVPN",
+            "--json",
+        ])
+        .expect("config rename parses");
+        assert_eq!(
+            rename_cli.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Rename {
+                    target: "Office".to_string(),
+                    new_name: "WorkVPN".to_string(),
+                    json: true,
+                }
+            })
+        );
+
+        let update_cli = Cli::try_parse_from(["operettui", "update", "--check", "--json"])
+            .expect("update --check --json parses");
+        assert!(matches!(
+            update_cli.command,
+            Some(Commands::Update {
+                check: true,
+                json: true,
+                ..
+            })
+        ));
     }
 }

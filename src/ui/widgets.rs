@@ -6,7 +6,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, ConfirmAction, FocusPane, ToastLevel};
+use crate::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal, ToastLevel};
 use crate::openvpn3::models::SessionStatusKind;
 use crate::ui::format::{format_bytes, format_count, format_rate};
 use crate::ui::theme;
@@ -73,7 +73,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     render_footer(frame, root[2], app);
 
-    if let Some(confirm) = &app.confirm {
+    if let Some(modal) = &app.import_modal {
+        render_import_modal(frame, area, modal);
+    } else if let Some(confirm) = &app.confirm {
         render_confirm_modal(frame, area, confirm);
     } else if app.show_help {
         render_help_modal(frame, area);
@@ -191,7 +193,7 @@ fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     if app.configs.is_empty() {
         let empty = Paragraph::new(
-            "No configuration profiles found.\nImport one with:\n  openvpn3 config-import --config <file.ovpn>",
+            "No configuration profiles found.\nPress 'a' or 'i' to import an .ovpn file, or run:\n  operettui config import <file.ovpn>",
         )
         .style(theme::MUTED)
         .wrap(Wrap { trim: false });
@@ -579,7 +581,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
     let hints = match app.focus {
         FocusPane::Configs => {
-            " Tab/1-4:pane │ j/k:move │ Enter/s:start │ r:refresh │ ?:help │ q:quit"
+            " Tab/1-4:pane │ j/k:move │ Enter/s:start │ a:import │ x:remove │ r:refresh │ ?:help │ q:quit"
         }
         FocusPane::Sessions => {
             " Tab/1-4:pane │ j/k:move │ p:pause/resume │ R:restart │ d:disconnect │ r:refresh │ ?:help │ q:quit"
@@ -595,8 +597,142 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Span::styled(hints, theme::MUTED)), area);
 }
 
+fn render_import_modal(frame: &mut Frame<'_>, area: Rect, modal: &ImportModal) {
+    let popup = centered_rect(70, 15, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::HELP_BORDER)
+        .title(Span::styled(
+            " Import OpenVPN Profile ",
+            theme::TITLE_FOCUSED,
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let name_placeholder = modal
+        .default_name_placeholder()
+        .map_or_else(|| "(optional)".to_string(), |s| format!("(default: {s})"));
+
+    let persistent_label = if modal.persistent {
+        "[x] Yes (survives service restart)"
+    } else {
+        "[ ] No (ephemeral)"
+    };
+
+    let mut lines = vec![
+        Line::from(""),
+        import_text_field_line(
+            "File path",
+            &modal.file_path,
+            "(path to .ovpn or .conf file)",
+            modal.active_field == ImportField::FilePath,
+        ),
+        import_text_field_line(
+            "Name",
+            &modal.name,
+            &name_placeholder,
+            modal.active_field == ImportField::Name,
+        ),
+        import_toggle_line(
+            "Persistent",
+            persistent_label,
+            modal.active_field == ImportField::Persistent,
+        ),
+        import_text_field_line(
+            "Tags",
+            &modal.tags,
+            "tag1, tag2 (optional)",
+            modal.active_field == ImportField::Tags,
+        ),
+        Line::from(""),
+    ];
+
+    if let Some(err) = &modal.validation_error {
+        lines.push(Line::from(vec![
+            Span::styled(" Error: ", theme::status_style(SessionStatusKind::Error)),
+            Span::styled(err.clone(), theme::status_style(SessionStatusKind::Error)),
+        ]));
+    } else if let Some(hint) = &modal.completion_hint {
+        lines.push(Line::from(Span::styled(format!(" {hint}"), theme::ACCENT)));
+    } else {
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [↑/↓]", theme::ACCENT),
+        Span::styled(" Field  ", theme::LABEL),
+        Span::styled("[Tab]", theme::ACCENT),
+        Span::styled(" Complete  ", theme::LABEL),
+        Span::styled("[Space]", theme::ACCENT),
+        Span::styled(" Toggle  ", theme::LABEL),
+        Span::styled("[Enter]", theme::status_style(SessionStatusKind::Connected)),
+        Span::styled(" Import  ", theme::LABEL),
+        Span::styled("[Esc]", theme::status_style(SessionStatusKind::Error)),
+        Span::styled(" Cancel", theme::LABEL),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn import_text_field_line<'a>(
+    label: &'static str,
+    value: &str,
+    placeholder: &str,
+    active: bool,
+) -> Line<'a> {
+    let marker = if active { "▸ " } else { "  " };
+    let label_style = if active {
+        theme::ACCENT.add_modifier(Modifier::BOLD)
+    } else {
+        theme::LABEL
+    };
+    let mut spans = vec![
+        Span::styled(marker, theme::ACCENT),
+        Span::styled(format!("{label:<11}: "), label_style),
+    ];
+
+    if active {
+        spans.push(Span::styled(
+            format!("{value}_"),
+            theme::VALUE.add_modifier(Modifier::BOLD),
+        ));
+    } else if value.is_empty() {
+        spans.push(Span::styled(placeholder.to_string(), theme::MUTED));
+    } else {
+        spans.push(Span::styled(value.to_string(), theme::VALUE));
+    }
+
+    Line::from(spans)
+}
+
+fn import_toggle_line<'a>(label: &'static str, value: &'static str, active: bool) -> Line<'a> {
+    let marker = if active { "▸ " } else { "  " };
+    let label_style = if active {
+        theme::ACCENT.add_modifier(Modifier::BOLD)
+    } else {
+        theme::LABEL
+    };
+    let val_style = if active {
+        theme::ACCENT.add_modifier(Modifier::BOLD)
+    } else {
+        theme::VALUE
+    };
+    Line::from(vec![
+        Span::styled(marker, theme::ACCENT),
+        Span::styled(format!("{label:<11}: "), label_style),
+        Span::styled(value, val_style),
+    ])
+}
+
 fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, confirm: &ConfirmAction) {
-    let popup = centered_rect(54, 7, area);
+    let popup = centered_rect(58, 8, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -632,7 +768,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, confirm: &ConfirmActi
 }
 
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
-    let popup = centered_rect(64, 18, area);
+    let popup = centered_rect(64, 20, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -663,6 +799,14 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
         help_line(
             "Enter / s  (in Configs)",
             "Start selected config in background",
+        ),
+        help_line(
+            "a / i      (in Configs)",
+            "Import .ovpn configuration profile",
+        ),
+        help_line(
+            "x / Del    (in Configs)",
+            "Remove selected profile (confirmation)",
         ),
         help_line(
             "p          (with Session)",

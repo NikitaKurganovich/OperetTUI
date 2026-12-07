@@ -1,21 +1,21 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use operettui::app::action::BackendEvent;
-use operettui::app::{App, ConfirmAction, FocusPane};
-use operettui::cli::Commands;
+use operettui::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal};
+use operettui::cli::{Commands, ConfigCommands};
 use operettui::error::Error;
 use operettui::headless::execute_subcommand;
 use operettui::openvpn3::OpenVpn3Backend;
 use operettui::openvpn3::cli_backend::CliBackend;
 use operettui::openvpn3::models::{
-    CommandOutcome, ConfigProfile, LogEntry, LogLevel, Session, SessionAction, SessionStats,
-    SessionStatusKind, StatusSnapshot,
+    CommandOutcome, ConfigProfile, ImportConfigRequest, LogEntry, LogLevel, Session, SessionAction,
+    SessionStats, SessionStatusKind, StatusSnapshot,
 };
+use operettui::update::UpdateCheck;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -46,11 +46,22 @@ impl Drop for TempDir {
 }
 
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let tmp = dir.join(format!("{name}.tmp"));
+    let src = dir.join(format!("{name}.src"));
     let final_path = dir.join(name);
-    fs::write(&tmp, body).expect("write temp script");
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).expect("chmod script");
-    fs::rename(&tmp, &final_path).expect("rename script");
+    fs::write(&src, body).expect("write temp script");
+    // Copy to a fresh inode in a child process so concurrent test `fork()`s in
+    // this process can never inherit an open writable fd to `final_path` (ETXTBSY).
+    let status = StdCommand::new("install")
+        .args([
+            "-m",
+            "0755",
+            src.to_str().expect("utf8 path"),
+            final_path.to_str().expect("utf8 path"),
+        ])
+        .status()
+        .expect("run install for test script");
+    assert!(status.success(), "install failed for test script");
+    let _ = fs::remove_file(&src);
     final_path
 }
 
@@ -135,6 +146,15 @@ EOF
   session-manage)
     printf 'Session action ok\n'
     ;;
+  config-import)
+    printf 'Configuration imported.  Configuration path: /net/openvpn/v3/configuration/cfg_new\n'
+    ;;
+  config-remove)
+    printf 'Configuration removed\n'
+    ;;
+  config-manage)
+    printf 'Configuration updated\n'
+    ;;
   log)
     printf '2026-12-05 [STATUS] Connected to peer\n'
     printf '2026-12-05 [WARN] Keepalive jitter\n'
@@ -209,6 +229,67 @@ esac
     assert_eq!(second.level, LogLevel::Warn);
     drop(stream);
 
+    // Config import, remove, and rename via CliBackend
+    let ovpn_file = dir.path().join("client.ovpn");
+    fs::write(&ovpn_file, "client\nremote 127.0.0.1 1194\n").expect("write ovpn");
+
+    let imported = backend
+        .import_config(&ImportConfigRequest {
+            file_path: ovpn_file.clone(),
+            name: Some("ClientProfile".to_string()),
+            persistent: true,
+            tags: vec!["corp".to_string(), "eu".to_string()],
+        })
+        .await
+        .expect("persistent import succeeds");
+    assert_eq!(imported.path, "/net/openvpn/v3/configuration/cfg_new");
+    assert_eq!(imported.name, "ClientProfile");
+
+    let imported_eph = backend
+        .import_config(&ImportConfigRequest {
+            file_path: ovpn_file.clone(),
+            name: None,
+            persistent: false,
+            tags: Vec::new(),
+        })
+        .await
+        .expect("ephemeral import succeeds");
+    assert_eq!(imported_eph.name, "client");
+
+    let missing_file_err = backend
+        .import_config(&ImportConfigRequest {
+            file_path: dir.path().join("missing.ovpn"),
+            name: None,
+            persistent: true,
+            tags: Vec::new(),
+        })
+        .await
+        .expect_err("missing file must fail pre-validation");
+    assert!(matches!(missing_file_err, Error::InvalidInput(_)));
+
+    let dir_err = backend
+        .import_config(&ImportConfigRequest {
+            file_path: dir.path().to_path_buf(),
+            name: None,
+            persistent: true,
+            tags: Vec::new(),
+        })
+        .await
+        .expect_err("directory must fail pre-validation");
+    assert!(matches!(dir_err, Error::InvalidInput(_)));
+
+    let rename_msg = backend
+        .rename_config("/net/openvpn/v3/configuration/cfg_new", "ClientRenamed")
+        .await
+        .expect("rename succeeds");
+    assert_eq!(rename_msg, "Configuration updated");
+
+    let remove_msg = backend
+        .remove_config("/net/openvpn/v3/configuration/cfg_new")
+        .await
+        .expect("remove succeeds");
+    assert_eq!(remove_msg, "Configuration removed");
+
     let recorded = fs::read_to_string(&inv_log).expect("read invocation log");
     assert!(recorded.contains("configs-list --json"));
     assert!(recorded.contains("session-stats --json --path /net/openvpn/v3/sessions/ses1"));
@@ -222,6 +303,17 @@ esac
     assert!(recorded.contains("session-manage --path /net/openvpn/v3/sessions/ses1 --restart"));
     assert!(recorded.contains("session-manage --path /net/openvpn/v3/sessions/ses1 --disconnect"));
     assert!(recorded.contains("log --session-path /net/openvpn/v3/sessions/ses1 --log-level 4"));
+    assert!(recorded.contains(&format!(
+        "config-import --config {} --name ClientProfile --persistent --tag corp --tag eu",
+        ovpn_file.display()
+    )));
+    assert!(recorded.contains(&format!("config-import --config {}", ovpn_file.display())));
+    assert!(recorded.contains(
+        "config-manage --path /net/openvpn/v3/configuration/cfg_new --rename ClientRenamed"
+    ));
+    assert!(
+        recorded.contains("config-remove --path /net/openvpn/v3/configuration/cfg_new --force")
+    );
 }
 
 #[tokio::test]
@@ -398,6 +490,48 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
     assert!(tiny_text.contains("Terminal too small"));
     assert!(tiny_text.contains("min 40x10"));
     assert!(!tiny_text.contains("[1] Sessions"));
+
+    // 8. ImportModal states (default, filled with hint, validation error)
+    app.confirm = None;
+    let modal = ImportModal {
+        file_path: "/tmp/office.ovpn".to_string(),
+        name: "Office".to_string(),
+        tags: "corp, eu".to_string(),
+        active_field: ImportField::FilePath,
+        completion_hint: Some("Matches: office.ovpn, office-eu.conf".to_string()),
+        ..ImportModal::default()
+    };
+    app.import_modal = Some(modal);
+    terminal
+        .draw(|f| operettui::ui::render(f, &app))
+        .expect("draw import modal with hint");
+    let import_text = buffer_text(&terminal);
+    assert!(import_text.contains("Import OpenVPN Profile"));
+    assert!(import_text.contains("/tmp/office.ovpn_"));
+    assert!(import_text.contains("Matches: office.ovpn"));
+
+    if let Some(m) = app.import_modal.as_mut() {
+        m.completion_hint = None;
+        m.validation_error = Some("File not found".to_string());
+    }
+    terminal
+        .draw(|f| operettui::ui::render(f, &app))
+        .expect("draw import modal with error");
+    assert!(buffer_text(&terminal).contains("Error: File not found"));
+
+    // 9. RemoveConfig confirm modal with active-session warning
+    app.import_modal = None;
+    app.confirm = Some(ConfirmAction::RemoveConfig {
+        config_path: "/net/openvpn/v3/configuration/cfg1".to_string(),
+        config_name: "RackNerd".to_string(),
+        has_active_session: true,
+    });
+    terminal
+        .draw(|f| operettui::ui::render(f, &app))
+        .expect("draw remove config confirm modal");
+    let remove_confirm_text = buffer_text(&terminal);
+    assert!(remove_confirm_text.contains("Confirm Remove Config"));
+    assert!(remove_confirm_text.contains("WARNING"));
 }
 
 #[tokio::test]
@@ -469,6 +603,15 @@ EOF
     ;;
   session-manage)
     printf 'Session action ok\n'
+    ;;
+  config-import)
+    printf 'Configuration imported.  Configuration path: /net/openvpn/v3/configuration/cfg_imported\n'
+    ;;
+  config-remove)
+    printf 'Configuration removed\n'
+    ;;
+  config-manage)
+    printf 'Configuration renamed\n'
     ;;
   *)
     exit 2
@@ -602,6 +745,145 @@ esac
     .await
     .expect_err("ambiguous target errors");
     assert!(matches!(err_kind(&ambig), "ambiguous"));
+
+    // Config subcommands via compiled binary + execute_subcommand
+    let ovpn_path = dir.path().join("branch.ovpn");
+    fs::write(&ovpn_path, "client\n").expect("write branch.ovpn");
+
+    let import_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
+        .args([
+            "--openvpn3-bin",
+            script.to_str().expect("utf8 path"),
+            "config",
+            "import",
+            ovpn_path.to_str().expect("utf8 path"),
+            "--name",
+            "BranchVPN",
+            "--tag",
+            "branch",
+            "--json",
+        ])
+        .output()
+        .expect("run operettui config import");
+    assert!(import_bin.status.success());
+    let import_outcome: CommandOutcome =
+        serde_json::from_slice(&import_bin.stdout).expect("import json");
+    assert_eq!(import_outcome.action, "config-import");
+    assert_eq!(
+        import_outcome.target,
+        "/net/openvpn/v3/configuration/cfg_imported"
+    );
+
+    let remove_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
+        .args([
+            "--openvpn3-bin",
+            script.to_str().expect("utf8 path"),
+            "config",
+            "remove",
+            "OfficeVPN",
+            "--json",
+        ])
+        .output()
+        .expect("run operettui config remove");
+    assert!(remove_bin.status.success());
+    let remove_outcome: CommandOutcome =
+        serde_json::from_slice(&remove_bin.stdout).expect("remove json");
+    assert_eq!(remove_outcome.action, "config-remove");
+    assert_eq!(remove_outcome.target, "/net/openvpn/v3/configuration/cfg1");
+
+    let rename_out = execute_subcommand(
+        &backend,
+        Commands::Config {
+            command: ConfigCommands::Rename {
+                target: "OfficeVPN".to_string(),
+                new_name: "HQ".to_string(),
+                json: false,
+            },
+        },
+    )
+    .await
+    .expect("config rename text");
+    assert!(rename_out.contains("Configuration renamed"));
+
+    let missing_remove = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
+        .args([
+            "--openvpn3-bin",
+            script.to_str().expect("utf8 path"),
+            "config",
+            "remove",
+            "NoSuchProfile",
+            "--json",
+        ])
+        .output()
+        .expect("run missing config remove");
+    assert!(!missing_remove.status.success());
+    let err_remove: serde_json::Value =
+        serde_json::from_slice(&missing_remove.stderr).expect("remove err json");
+    assert_eq!(err_remove["ok"], false);
+}
+
+#[test]
+fn update_check_queries_local_bare_git_repo() {
+    let dir = TempDir::new("update_check");
+    let src = dir.path().join("src");
+    let bare = dir.path().join("bare.git");
+    fs::create_dir_all(&src).expect("create src");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["config", "user.name", "Tester"]);
+    run_git(&src, &["config", "user.email", "tester@example.com"]);
+    fs::write(src.join("README.md"), "# test\n").expect("write readme");
+    run_git(&src, &["add", "README.md"]);
+    run_git(&src, &["commit", "-m", "initial"]);
+    let expected_sha = run_git(&src, &["rev-parse", "HEAD"]);
+
+    let clone_out = StdCommand::new("git")
+        .args([
+            "clone",
+            "--bare",
+            src.to_str().expect("utf8"),
+            bare.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("clone bare");
+    assert!(clone_out.status.success());
+
+    let repo_url = format!("file://{}", bare.display());
+    let check_out = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
+        .args([
+            "update", "--check", "--json", "--repo", &repo_url, "--ref", "main",
+        ])
+        .output()
+        .expect("run operettui update --check --json");
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let parsed: UpdateCheck =
+        serde_json::from_slice(&check_out.stdout).expect("parse UpdateCheck json");
+    assert_eq!(parsed.current_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(parsed.remote_ref, "main");
+    assert_eq!(parsed.remote_commit, expected_sha);
+    assert_eq!(
+        parsed.update_available,
+        parsed.dirty || parsed.current_commit.as_deref() != Some(expected_sha.as_str())
+    );
 }
 
 fn err_kind(err: &Error) -> &'static str {
