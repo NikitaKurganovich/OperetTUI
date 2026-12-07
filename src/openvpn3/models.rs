@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -195,6 +196,22 @@ pub enum LogLevel {
     Plain,
 }
 
+/// Parameters for importing an `.ovpn` configuration profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportConfigRequest {
+    pub file_path: PathBuf,
+    pub name: Option<String>,
+    pub persistent: bool,
+    pub tags: Vec<String>,
+}
+
+/// Result returned after importing a configuration profile into `OpenVPN` 3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedConfig {
+    pub path: String,
+    pub name: String,
+}
+
 /// Capabilities supported by a concrete [`super::OpenVpn3Backend`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -204,6 +221,9 @@ pub struct BackendCapabilities {
     pub session_stats: bool,
     pub multi_session: bool,
     pub live_logs: bool,
+    pub import_config: bool,
+    pub remove_config: bool,
+    pub manage_config: bool,
 }
 
 /// Aggregated status snapshot emitted by `operettui status --json`.

@@ -26,6 +26,10 @@ jobs:
         run: cargo test --all-targets
       - name: Run Omarchy extension model tests
         run: node --test extensions/omarchy-shell/tests/model.test.mjs
+      - name: Check and test installation scripts
+        run: |
+          bash -n install.sh extensions/omarchy-shell/install.sh
+          bash tests/install_scripts.sh
       - name: Validate Omarchy manifest and entry points
         run: |
           jq -e '.schemaVersion == 1 and .id and .entryPoints.barWidget' manifest.json >/dev/null

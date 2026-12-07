@@ -5,6 +5,7 @@ import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import qs.Ui as Ui
 import "Model.js" as Model
 
 Panel {
@@ -32,8 +33,13 @@ Panel {
   property int sessionIndex: 0
   property int profileIndex: 0
   property bool cursorActive: false
+  property bool importFormOpen: false
+  property bool importPersistent: true
+  property string importFormError: ""
+  property var pendingRemoveProfile: null
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color surface: bar ? bar.background : Commons.Color.background
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
@@ -70,7 +76,8 @@ Panel {
   }, {
     notInstalled: strings.t("bar.notInstalled"),
     disconnected: strings.t("bar.disconnected"),
-    errorPrefix: strings.t("bar.errorPrefix")
+    errorPrefix: strings.t("bar.errorPrefix"),
+    shortcutHint: strings.t("bar.shortcutHint")
   })
 
   function ensureCursor() {
@@ -171,17 +178,80 @@ Panel {
   }
 
   function triggerQuickToggle() {
-    vpn.quickToggle({
+    return vpn.quickToggle({
       connecting: strings.t("panel.connectingAction").arg(vpn.primaryProfileName || "VPN"),
       disconnecting: strings.t("panel.disconnectingAction").arg(vpn.primaryProfileName || "VPN"),
       resuming: strings.t("panel.resumingAction").arg(vpn.primaryProfileName || "VPN")
     })
   }
 
+  function openImportForm() {
+    importFormOpen = true
+    importPersistent = true
+    importFormError = ""
+    if (panel.loadedContent && panel.loadedContent.importPathField) {
+      panel.loadedContent.importPathField.text = ""
+    }
+    if (panel.loadedContent && panel.loadedContent.importNameField) {
+      panel.loadedContent.importNameField.text = ""
+    }
+    Qt.callLater(function() {
+      if (panel.loadedContent && panel.loadedContent.importPathField) {
+        panel.loadedContent.importPathField.forceActiveFocus()
+      }
+    })
+  }
+
+  function closeImportForm() {
+    importFormOpen = false
+    importFormError = ""
+    if (panel.loadedContent) {
+      panel.loadedContent.forceActiveFocus()
+    }
+  }
+
+  function startImportFlow() {
+    if (!vpn.capabilities.importConfig || vpn.busy || vpn.pickerRunning) return
+    if (importFormOpen) {
+      closeImportForm()
+      return
+    }
+    vpn.pickConfigFile(
+      strings.t("panel.importPickerTitle"),
+      strings.t("panel.importPickerFilter")
+    )
+  }
+
+  function submitImportForm() {
+    if (!panel.loadedContent) return
+    var pathVal = panel.loadedContent.importPathField ? panel.loadedContent.importPathField.text : ""
+    var nameVal = panel.loadedContent.importNameField ? panel.loadedContent.importNameField.text : ""
+    var validated = Model.validateImportInput(pathVal, nameVal)
+    if (!validated.ok) {
+      importFormError = validated.error
+      return
+    }
+    var effectiveName = validated.name || Model.deriveProfileName(validated.filePath)
+    var displayName = effectiveName || validated.filePath
+    var ok = vpn.importConfig(
+      validated.filePath,
+      effectiveName,
+      importPersistent,
+      strings.t("panel.importingAction").arg(displayName)
+    )
+    if (ok) {
+      closeImportForm()
+    }
+  }
+
   onOpenedChanged: {
     if (opened) {
       cursorActive = false
       ensureCursor()
+    } else {
+      importFormOpen = false
+      importFormError = ""
+      pendingRemoveProfile = null
     }
   }
 
@@ -189,6 +259,18 @@ Panel {
     target: vpn
     function onSessionsChanged() { root.ensureCursor() }
     function onConfigsChanged() { root.ensureCursor() }
+    function onFilePicked(filePath) {
+      var derived = Model.deriveProfileName(filePath)
+      vpn.importConfig(
+        filePath,
+        derived,
+        true,
+        strings.t("panel.importingAction").arg(derived || filePath)
+      )
+    }
+    function onFilePickerUnavailable() {
+      root.openImportForm()
+    }
   }
 
   ShellIpc {
@@ -253,14 +335,18 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
+    yielding: vpn.pickerRunning
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(520))
 
     content: PanelKeyCatcher {
       id: keyCatcher
+      property alias importPathField: importPathField
+      property alias importNameField: importNameField
       implicitHeight: column.implicitHeight
       anchors.fill: parent
+      blocked: removeConfirm.opened || importPathField.activeFocus || importNameField.activeFocus
 
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) {
@@ -273,9 +359,19 @@ Panel {
       onActivateRequested: {
         if (root.cursorActive) root.activateCursor()
       }
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.importFormOpen) root.closeImportForm()
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onDeleteRequested: {
+        if (root.focusSection === "profiles") {
+          var cfg = root.selectedProfile()
+          if (cfg && !root.isProfileActive(cfg) && vpn.capabilities.removeConfig && !vpn.busy) {
+            root.pendingRemoveProfile = cfg
+          }
+          return
+        }
         var ses = root.selectedSession()
         if (ses) {
           vpn.disconnectSession(
@@ -287,6 +383,8 @@ Panel {
       onTextKey: function(t) {
         if (t === "r") {
           vpn.refresh(true)
+        } else if (t === "a" || t === "A") {
+          root.startImportFlow()
         } else if (t === "R") {
           var rs = root.selectedSession()
           if (rs && vpn.capabilities.restart) {
@@ -472,23 +570,157 @@ Panel {
           }
 
           PanelSeparator {
-            visible: vpn.installed
+            visible: vpn.installed || root.importFormOpen
             foreground: root.foreground
           }
 
           Column {
-            visible: vpn.installed
+            visible: vpn.installed || root.importFormOpen
             width: parent.width
             spacing: Style.space(8)
 
-            PanelSectionHeader {
-              text: strings.tn("panel.profilesHeader", vpn.configs.length).arg(Commons.I18n.formatNumber(vpn.configs.length))
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            RowLayout {
+              visible: vpn.installed
+              width: parent.width
+              spacing: Style.space(6)
+
+              PanelSectionHeader {
+                Layout.fillWidth: true
+                text: strings.tn("panel.profilesHeader", vpn.configs.length).arg(Commons.I18n.formatNumber(vpn.configs.length))
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              PanelActionButton {
+                visible: vpn.capabilities.importConfig
+                iconText: "+"
+                tooltipText: strings.t("panel.importTooltip")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                bordered: true
+                enabled: !vpn.busy && !vpn.pickerRunning
+                onClicked: root.startImportFlow()
+              }
+            }
+
+            BorderSurface {
+              id: importForm
+              visible: root.importFormOpen
+              width: parent.width
+              implicitHeight: importFormCol.implicitHeight + Style.space(18)
+              color: "transparent"
+              borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+              radius: Style.cornerRadius
+
+              ColumnLayout {
+                id: importFormCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: Style.space(9)
+                spacing: Style.space(8)
+
+                PlainText {
+                  Layout.fillWidth: true
+                  text: strings.t("panel.importFormTitle")
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                }
+
+                Ui.TextField {
+                  id: importPathField
+                  Layout.fillWidth: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  font.family: root.fontFamily
+                  placeholderText: strings.t("panel.importPathPlaceholder")
+                  onTextChanged: if (root.importFormError !== "") root.importFormError = ""
+                  onAccepted: importNameField.forceActiveFocus()
+                  Keys.onEscapePressed: root.closeImportForm()
+                }
+
+                Ui.TextField {
+                  id: importNameField
+                  Layout.fillWidth: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  font.family: root.fontFamily
+                  placeholderText: {
+                    var derived = Model.deriveProfileName(importPathField.text)
+                    return derived !== ""
+                      ? strings.t("panel.importNameDefault").arg(derived)
+                      : strings.t("panel.importNamePlaceholder")
+                  }
+                  onTextChanged: if (root.importFormError !== "") root.importFormError = ""
+                  onAccepted: root.submitImportForm()
+                  Keys.onEscapePressed: root.closeImportForm()
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(8)
+
+                  PlainText {
+                    Layout.fillWidth: true
+                    text: strings.t("panel.importPersistentLabel")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  Ui.ToggleSwitch {
+                    checked: root.importPersistent
+                    foreground: root.foreground
+                    accent: root.accent
+                    onToggled: root.importPersistent = !root.importPersistent
+                  }
+                }
+
+                PlainText {
+                  visible: root.importFormError !== ""
+                  Layout.fillWidth: true
+                  text: root.importFormError
+                  color: root.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(8)
+
+                  Item { Layout.fillWidth: true }
+
+                  Ui.Button {
+                    text: strings.t("panel.cancel")
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    bordered: true
+                    focusable: true
+                    onClicked: root.closeImportForm()
+                  }
+
+                  Ui.Button {
+                    text: strings.t("panel.importSubmit")
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    bordered: true
+                    selected: true
+                    focusable: true
+                    enabled: !vpn.busy
+                    onClicked: root.submitImportForm()
+                  }
+                }
+              }
             }
 
             PlainText {
-              visible: vpn.configs.length === 0
+              visible: vpn.installed && vpn.configs.length === 0
               width: parent.width
               text: strings.t("panel.noProfiles")
               color: root.dim
@@ -498,7 +730,7 @@ Panel {
             }
 
             Repeater {
-              model: vpn.configs
+              model: vpn.installed ? vpn.configs : []
               ProfileRow {
                 required property var modelData
                 required property int index
@@ -507,6 +739,41 @@ Panel {
                 rowIndex: index
               }
             }
+          }
+        }
+      }
+
+      Ui.ConfirmDialog {
+        id: removeConfirm
+        anchors.fill: parent
+        z: 20
+        opened: root.pendingRemoveProfile !== null
+        message: root.pendingRemoveProfile
+          ? strings.t("panel.removeConfirmMessage").arg(root.pendingRemoveProfile.name)
+          : ""
+        cancelText: strings.t("panel.cancel")
+        confirmText: strings.t("panel.removeConfirmButton")
+        foreground: root.foreground
+        background: root.surface
+        fontFamily: root.fontFamily
+        onOpenedChanged: {
+          selectedIndex = 1
+          if (opened) forceActiveFocus()
+          else keyCatcher.forceActiveFocus()
+        }
+        Keys.onPressed: function(event) {
+          handleKey(event)
+          event.accepted = true
+        }
+        onCanceled: root.pendingRemoveProfile = null
+        onConfirmed: {
+          var target = root.pendingRemoveProfile
+          root.pendingRemoveProfile = null
+          if (target) {
+            vpn.removeConfig(
+              target.path || target.name,
+              strings.t("panel.removingAction").arg(target.name)
+            )
           }
         }
       }
@@ -699,7 +966,7 @@ Panel {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: pRow.isValid && !vpn.busy ? Qt.PointingHandCursor : Qt.ArrowCursor
-      enabled: pRow.isValid && !vpn.busy
+      enabled: !vpn.busy
       onEntered: {
         root.cursorActive = true
         root.focusSection = "profiles"
@@ -796,6 +1063,21 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         font.bold: true
+      }
+
+      PanelActionButton {
+        visible: !pRow.isActive && vpn.capabilities.removeConfig
+        iconText: "✕"
+        tooltipText: strings.t("panel.removeProfileTooltip")
+        foreground: root.foreground
+        hoverColor: root.urgent
+        fontFamily: root.fontFamily
+        enabled: !vpn.busy
+        onClicked: {
+          if (pRow.profile) {
+            root.pendingRemoveProfile = pRow.profile
+          }
+        }
       }
     }
   }

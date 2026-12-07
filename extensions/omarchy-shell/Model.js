@@ -99,7 +99,110 @@ function normalizeCapabilities(raw) {
     restart: src.restart !== false,
     sessionStats: src.session_stats !== false,
     multiSession: src.multi_session !== false,
-    liveLogs: src.live_logs !== false
+    liveLogs: src.live_logs !== false,
+    importConfig: src.import_config !== false,
+    removeConfig: src.remove_config !== false,
+    manageConfig: src.manage_config !== false
+  }
+}
+
+function deriveProfileName(filePath) {
+  if (typeof filePath !== "string") return ""
+  var normalized = filePath.replace(/\\/g, "/").trim()
+  if (normalized === "") return ""
+  var parts = normalized.split("/")
+  var base = ""
+  for (var i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] !== "") {
+      base = parts[i]
+      break
+    }
+  }
+  if (base === "") return ""
+  var stem = base.replace(/\.(ovpn|conf)$/i, "")
+  var cleaned = clampString(stem, 64).replace(/^-+/, "").trim()
+  return clampString(cleaned, 64)
+}
+
+function validateImportInput(filePath, name) {
+  if (typeof filePath !== "string") {
+    return { ok: false, error: "File path is required" }
+  }
+  if (/[\u0000-\u001F\u007F]/.test(filePath)) {
+    return { ok: false, error: "File path contains invalid control characters" }
+  }
+  var trimmedPath = filePath.trim()
+  if (trimmedPath.length === 0) {
+    return { ok: false, error: "File path is required" }
+  }
+  if (trimmedPath.length > 1024) {
+    return { ok: false, error: "File path exceeds maximum length" }
+  }
+
+  var trimmedName = ""
+  if (name !== undefined && name !== null) {
+    var rawName = String(name)
+    if (/[\u0000-\u001F\u007F]/.test(rawName)) {
+      return { ok: false, error: "Profile name contains invalid control characters" }
+    }
+    trimmedName = rawName.trim()
+    if (trimmedName.length > 128) {
+      return { ok: false, error: "Profile name exceeds maximum length" }
+    }
+    if (trimmedName.charAt(0) === "-") {
+      return { ok: false, error: "Profile name must not start with '-'" }
+    }
+  }
+
+  return {
+    ok: true,
+    filePath: trimmedPath,
+    name: trimmedName
+  }
+}
+
+function buildImportArgs(filePath, name, persistent) {
+  var validated = validateImportInput(filePath, name)
+  if (!validated.ok) {
+    return validated
+  }
+  var args = ["config", "import", validated.filePath]
+  if (validated.name !== "") {
+    args.push("--name")
+    args.push(validated.name)
+  }
+  if (persistent === false) {
+    args.push("--ephemeral")
+  }
+  args.push("--json")
+  var displayName = validated.name || deriveProfileName(validated.filePath) || clampString(validated.filePath, 64)
+  return {
+    ok: true,
+    args: args,
+    displayName: displayName
+  }
+}
+
+function buildRemoveArgs(configTarget) {
+  if (typeof configTarget !== "string") {
+    return { ok: false, error: "Profile target is required" }
+  }
+  if (/[\u0000-\u001F\u007F]/.test(configTarget)) {
+    return { ok: false, error: "Profile target contains invalid control characters" }
+  }
+  var trimmed = configTarget.trim()
+  if (trimmed.length === 0) {
+    return { ok: false, error: "Profile target is required" }
+  }
+  if (trimmed.length > 256) {
+    return { ok: false, error: "Profile target exceeds maximum length" }
+  }
+  if (trimmed.charAt(0) === "-") {
+    return { ok: false, error: "Profile target must not start with '-'" }
+  }
+  return {
+    ok: true,
+    args: ["config", "remove", trimmed, "--json"]
   }
 }
 
@@ -245,36 +348,43 @@ function pickQuickToggleAction(state) {
 
 function summarizeTooltip(state, labels) {
   var l = labels || {}
-  if (!state || state.installed === false) {
-    return neutralizeMarkup(l.notInstalled || "OperetTUI: operettui binary not found")
-  }
-
-  var sessions = Array.isArray(state.sessions) ? state.sessions : []
-  var stats = state.stats && typeof state.stats === "object" ? state.stats : {}
-
-  if (sessions.length === 0) {
-    if (state.lastError) {
-      var errMsg = clampString(state.lastError, 160)
-      return neutralizeMarkup((l.errorPrefix || "OpenVPN 3 error: ") + errMsg)
-    }
-    return neutralizeMarkup(l.disconnected || "OpenVPN 3: Disconnected")
-  }
-
   var lines = []
-  for (var i = 0; i < sessions.length && i < 4; i++) {
-    var s = sessions[i]
-    var head = clampString(s.configName, 64)
-    if (s.device) head += " (" + clampString(s.device, 16) + ")"
-    head += " — " + clampString(s.statusKind, 24)
-    var st = stats[s.path]
-    if (st) {
-      head += " [↓ " + formatBytes(st.tunBytesIn || st.bytesIn) + " ↑ " + formatBytes(st.tunBytesOut || st.bytesOut) + "]"
+
+  if (!state || state.installed === false) {
+    lines.push(l.notInstalled || "OperetTUI: operettui binary not found")
+  } else {
+    var sessions = Array.isArray(state.sessions) ? state.sessions : []
+    var stats = state.stats && typeof state.stats === "object" ? state.stats : {}
+
+    if (sessions.length === 0) {
+      if (state.lastError) {
+        var errMsg = clampString(state.lastError, 160)
+        lines.push((l.errorPrefix || "OpenVPN 3 error: ") + errMsg)
+      } else {
+        lines.push(l.disconnected || "OpenVPN 3: Disconnected")
+      }
+    } else {
+      for (var i = 0; i < sessions.length && i < 4; i++) {
+        var s = sessions[i]
+        var head = clampString(s.configName, 64)
+        if (s.device) head += " (" + clampString(s.device, 16) + ")"
+        head += " — " + clampString(s.statusKind, 24)
+        var st = stats[s.path]
+        if (st) {
+          head += " [↓ " + formatBytes(st.tunBytesIn || st.bytesIn) + " ↑ " + formatBytes(st.tunBytesOut || st.bytesOut) + "]"
+        }
+        lines.push(head)
+      }
+
+      if (sessions.length > 4) {
+        lines.push("+" + (sessions.length - 4) + " more")
+      }
     }
-    lines.push(head)
   }
 
-  if (sessions.length > 4) {
-    lines.push("+" + (sessions.length - 4) + " more")
+  var shortcutHint = clampString(l.shortcutHint, 64)
+  if (shortcutHint !== "") {
+    lines.push(shortcutHint)
   }
 
   return neutralizeMarkup(lines.join("\n"))

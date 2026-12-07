@@ -20,7 +20,10 @@ Item {
     restart: true,
     sessionStats: true,
     multiSession: true,
-    liveLogs: true
+    liveLogs: true,
+    importConfig: true,
+    removeConfig: true,
+    manageConfig: true
   })
   property var configs: []
   property var sessions: []
@@ -36,6 +39,7 @@ Item {
     return Model.isValidBinaryName(raw) ? raw : "operettui"
   }
   readonly property bool busy: probeProcess.running || statusProcess.running || actionProcess.running
+  readonly property bool pickerRunning: pickerProbeProcess.running || filePickerProcess.running
   readonly property bool active: connectedCount > 0
   readonly property bool pausedOnly: !active && pausedCount > 0
   readonly property bool hasError: lastError !== "" || !installed
@@ -56,6 +60,13 @@ Item {
   property string _actionOutput: ""
   property string _actionError: ""
   property bool _pendingFullStats: false
+  property string _pickerTitle: ""
+  property string _pickerFilterLabel: ""
+  property string _pickerProbeCandidate: ""
+  property string _pickerStdout: ""
+
+  signal filePickerUnavailable()
+  signal filePicked(string filePath)
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -140,6 +151,42 @@ Item {
   function restartSession(sessionPath, label) {
     if (!sessionPath) return
     runAction(["restart", String(sessionPath), "--json"], label || "")
+  }
+
+  function importConfig(filePath, name, persistent, label) {
+    if (!installed || actionProcess.running) return false
+    var built = Model.buildImportArgs(filePath, name, persistent)
+    if (!built.ok) {
+      root.lastError = built.error
+      root.actionStatus = built.error
+      actionStatusTimer.restart()
+      return false
+    }
+    runAction(built.args, label || "")
+    return true
+  }
+
+  function removeConfig(configTarget, label) {
+    if (!installed || actionProcess.running) return false
+    var built = Model.buildRemoveArgs(configTarget)
+    if (!built.ok) {
+      root.lastError = built.error
+      root.actionStatus = built.error
+      actionStatusTimer.restart()
+      return false
+    }
+    runAction(built.args, label || "")
+    return true
+  }
+
+  function pickConfigFile(title, filterLabel) {
+    if (!installed || busy || pickerRunning) return false
+    _pickerTitle = Model.clampString(title || "Import OpenVPN Profile", 128)
+    _pickerFilterLabel = Model.clampString(filterLabel || "OpenVPN profiles", 64)
+    _pickerProbeCandidate = "zenity"
+    pickerProbeProcess.command = ["zenity", "--version"]
+    pickerProbeProcess.running = true
+    return true
   }
 
   function toggleSessionPause(session, pauseLabel, resumeLabel) {
@@ -310,6 +357,59 @@ Item {
         root.actionStatus = ""
       }
       delayedRefresh.restart()
+    }
+  }
+
+  Process {
+    id: pickerProbeProcess
+    running: false
+    command: []
+    onExited: function(exitCode) {
+      if (root._pickerProbeCandidate === "zenity") {
+        if (exitCode === 0) {
+          root._pickerStdout = ""
+          filePickerProcess.command = [
+            "zenity",
+            "--file-selection",
+            "--title=" + root._pickerTitle,
+            "--file-filter=" + root._pickerFilterLabel + " | *.ovpn *.conf",
+            "--file-filter=All files | *"
+          ]
+          filePickerProcess.running = true
+        } else {
+          root._pickerProbeCandidate = "kdialog"
+          pickerProbeProcess.command = ["kdialog", "--version"]
+          pickerProbeProcess.running = true
+        }
+      } else if (root._pickerProbeCandidate === "kdialog") {
+        if (exitCode === 0) {
+          root._pickerStdout = ""
+          filePickerProcess.command = [
+            "kdialog",
+            "--getopenfilename",
+            ".",
+            "*.ovpn *.conf|" + root._pickerFilterLabel
+          ]
+          filePickerProcess.running = true
+        } else {
+          root.filePickerUnavailable()
+        }
+      }
+    }
+  }
+
+  Process {
+    id: filePickerProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: pickerStdout; waitForEnd: true; onStreamFinished: root._pickerStdout = text }
+    onExited: function(exitCode) {
+      var raw = String(pickerStdout.text || root._pickerStdout || "")
+      var firstLine = raw.split(/\r?\n/)[0] || ""
+      var picked = firstLine.trim()
+      if (exitCode === 0 && picked !== "") {
+        root.filePicked(picked)
+      }
     }
   }
 }

@@ -1,5 +1,8 @@
 use crate::error::Result;
-use crate::openvpn3::models::{ConfigProfile, LogEntry, Session, SessionAction, SessionStats};
+use crate::openvpn3::models::{
+    ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session, SessionAction,
+    SessionStats,
+};
 
 /// Commands emitted by [`crate::app::App`] for asynchronous execution by the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +19,13 @@ pub enum BackendCommand {
         session_path: String,
         config_name: String,
         action: SessionAction,
+    },
+    ImportConfig {
+        request: ImportConfigRequest,
+    },
+    RemoveConfig {
+        config_path: String,
+        config_name: String,
     },
     AttachLogs {
         session_path: Option<String>,
@@ -34,6 +44,9 @@ pub enum BackendEvent {
     ActionFinished {
         description: String,
         result: Result<String>,
+    },
+    ConfigImported {
+        result: Result<ImportedConfig>,
     },
     LogReceived {
         session_path: String,

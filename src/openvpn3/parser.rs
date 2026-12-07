@@ -307,6 +307,50 @@ pub fn parse_version_output(input: &str) -> String {
         .to_string()
 }
 
+/// Parses the D-Bus configuration path printed by `openvpn3 config-import`.
+pub fn parse_config_import_output(input: &str) -> Result<String> {
+    const DBUS_PREFIX: &str = "/net/openvpn/v3/configuration/";
+
+    for line in input.lines() {
+        if let Some(idx) = line.find(DBUS_PREFIX) {
+            let candidate = line[idx..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(['.', ',', ';', ':']);
+            if let Some(suffix) = candidate.strip_prefix(DBUS_PREFIX)
+                && !suffix.is_empty()
+            {
+                return Ok(candidate.to_string());
+            }
+        }
+    }
+
+    for line in input.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find("configuration path:") {
+            let rest = line[idx + "configuration path:".len()..]
+                .trim()
+                .trim_end_matches(['.', ',', ';', ':']);
+            if !rest.is_empty() && !rest.chars().any(char::is_whitespace) {
+                return Ok(rest.to_string());
+            }
+        }
+    }
+
+    Err(Error::Parse {
+        context: "config-import output".to_string(),
+        message: if input.trim().is_empty() {
+            "empty output".to_string()
+        } else {
+            format!(
+                "missing configuration D-Bus path in output `{}`",
+                input.trim()
+            )
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +556,39 @@ Connected to: tcp:10.0.0.1:443
             parse_version_output("OpenVPN3/Linux v27.1 (openvpn3)\nOpenVPN core 3.11.7\n"),
             "OpenVPN3/Linux v27.1 (openvpn3)"
         );
+    }
+
+    #[test]
+    fn parses_config_import_output_variants() {
+        assert_eq!(
+            parse_config_import_output(
+                "Configuration imported.  Configuration path: /net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d\n"
+            )
+            .expect("standard import line"),
+            "/net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d"
+        );
+
+        assert_eq!(
+            parse_config_import_output(
+                "Importing profile...\n    Configuration path: /net/openvpn/v3/configuration/abc123.\n"
+            )
+            .expect("indented import line"),
+            "/net/openvpn/v3/configuration/abc123"
+        );
+
+        assert_eq!(
+            parse_config_import_output("/net/openvpn/v3/configuration/bare_id")
+                .expect("bare dbus path"),
+            "/net/openvpn/v3/configuration/bare_id"
+        );
+
+        assert!(matches!(
+            parse_config_import_output(""),
+            Err(Error::Parse { .. })
+        ));
+        assert!(matches!(
+            parse_config_import_output("Configuration failed"),
+            Err(Error::Parse { .. })
+        ));
     }
 }

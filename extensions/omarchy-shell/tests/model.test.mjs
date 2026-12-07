@@ -12,7 +12,7 @@ function loadModel() {
   const raw = fs.readFileSync(modelPath, "utf8").replace(/^\s*\.pragma\s+library\s*/m, "");
   const context = vm.createContext({});
   return vm.runInContext(
-    `${raw}\n;({ MAX_PAYLOAD_BYTES, MAX_ITEMS, MAX_STRING_LEN, MAX_ERRORS, clampString, neutralizeMarkup, isValidBinaryName, toSafeNumber, normalizeConfig, normalizeSession, normalizeStats, normalizeCapabilities, parseStatusPayload, formatBytes, pickQuickToggleAction, summarizeTooltip });`,
+    `${raw}\n;({ MAX_PAYLOAD_BYTES, MAX_ITEMS, MAX_STRING_LEN, MAX_ERRORS, clampString, neutralizeMarkup, isValidBinaryName, toSafeNumber, normalizeConfig, normalizeSession, normalizeStats, normalizeCapabilities, parseStatusPayload, formatBytes, pickQuickToggleAction, summarizeTooltip, deriveProfileName, validateImportInput, buildImportArgs, buildRemoveArgs });`,
     context,
     { filename: "Model.js" },
   );
@@ -175,4 +175,98 @@ test("isValidBinaryName rejects empty, control chars, and flag-like values", () 
   assert.equal(Model.isValidBinaryName("   "), false);
   assert.equal(Model.isValidBinaryName("--help"), false);
   assert.equal(Model.isValidBinaryName("foo\nbar"), false);
+});
+
+test("normalizeCapabilities parses import/remove/manage flags with safe defaults", () => {
+  const defaults = Model.normalizeCapabilities({});
+  assert.equal(defaults.importConfig, true);
+  assert.equal(defaults.removeConfig, true);
+  assert.equal(defaults.manageConfig, true);
+
+  const partial = Model.normalizeCapabilities({
+    import_config: true,
+    remove_config: false,
+    manage_config: false,
+  });
+  assert.equal(partial.importConfig, true);
+  assert.equal(partial.removeConfig, false);
+  assert.equal(partial.manageConfig, false);
+});
+
+test("deriveProfileName and validateImportInput sanitize and validate inputs", () => {
+  assert.equal(Model.deriveProfileName("/home/user/vpn/Office-EU.ovpn"), "Office-EU");
+  assert.equal(Model.deriveProfileName("C:\\profiles\\Home.CONF"), "Home");
+  assert.equal(Model.deriveProfileName("/tmp/--weird.ovpn"), "weird");
+  assert.equal(Model.deriveProfileName(""), "");
+
+  assert.equal(Model.validateImportInput("", "Work").ok, false);
+  assert.equal(Model.validateImportInput("/tmp/a.ovpn\nrm", "").ok, false);
+  assert.equal(Model.validateImportInput("/tmp/a.ovpn", "--flag").ok, false);
+  assert.equal(Model.validateImportInput("/tmp/a.ovpn", "Bad\x00Name").ok, false);
+  assert.equal(Model.validateImportInput(`/tmp/${"x".repeat(1030)}`, "").ok, false);
+
+  const valid = Model.validateImportInput("  /tmp/work.ovpn ", " Work ");
+  assert.equal(valid.ok, true);
+  assert.equal(valid.filePath, "/tmp/work.ovpn");
+  assert.equal(valid.name, "Work");
+});
+
+test("buildImportArgs and buildRemoveArgs build strict argv arrays", () => {
+  const persistentImport = Model.buildImportArgs("/tmp/corp.ovpn", "CorpVPN", true);
+  assert.equal(persistentImport.ok, true);
+  assert.deepEqual(Array.from(persistentImport.args), [
+    "config",
+    "import",
+    "/tmp/corp.ovpn",
+    "--name",
+    "CorpVPN",
+    "--json",
+  ]);
+  assert.equal(persistentImport.displayName, "CorpVPN");
+
+  const ephemeralImport = Model.buildImportArgs("/tmp/guest.ovpn", "", false);
+  assert.equal(ephemeralImport.ok, true);
+  assert.deepEqual(Array.from(ephemeralImport.args), [
+    "config",
+    "import",
+    "/tmp/guest.ovpn",
+    "--ephemeral",
+    "--json",
+  ]);
+  assert.equal(ephemeralImport.displayName, "guest");
+
+  assert.equal(Model.buildImportArgs("/tmp/a.ovpn", "-bad", true).ok, false);
+
+  const removeOk = Model.buildRemoveArgs("/net/openvpn/v3/configuration/c1");
+  assert.equal(removeOk.ok, true);
+  assert.deepEqual(Array.from(removeOk.args), [
+    "config",
+    "remove",
+    "/net/openvpn/v3/configuration/c1",
+    "--json",
+  ]);
+  assert.equal(Model.buildRemoveArgs("").ok, false);
+  assert.equal(Model.buildRemoveArgs("--force").ok, false);
+  assert.equal(Model.buildRemoveArgs("bad\nline").ok, false);
+});
+
+test("markup-shaped profile names are neutralized when summarized for tooltips", () => {
+  const xssName = `<img src="https://example.invalid/p.png">`;
+  const payload = JSON.stringify({
+    configs: [{ path: "/c/xss", name: xssName, valid: true }],
+    sessions: [{ path: "/s/xss", config_name: xssName, status_kind: "Connected" }],
+    stats: {},
+  });
+  const parsed = Model.parseStatusPayload(payload);
+  assert.equal(parsed.ok, true);
+  const tip = Model.summarizeTooltip({ installed: true, sessions: parsed.data.sessions, stats: {} });
+  assert.ok(!tip.includes("<img"));
+  assert.ok(tip.includes("&lt;img"));
+
+  const tipWithHint = Model.summarizeTooltip(
+    { installed: true, sessions: [], stats: {} },
+    { disconnected: "Disconnected", shortcutHint: "Shortcut: <b>Super+Alt+O</b>" },
+  );
+  assert.ok(!tipWithHint.includes("<b>"));
+  assert.ok(tipWithHint.includes("&lt;b&gt;Super+Alt+O&lt;/b&gt;"));
 });

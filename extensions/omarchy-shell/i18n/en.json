@@ -2,6 +2,7 @@
   "bar.notInstalled": "OperetTUI binary not found",
   "bar.disconnected": "OpenVPN 3: Disconnected",
   "bar.errorPrefix": "OpenVPN 3 error: ",
+  "bar.shortcutHint": "Shortcut: Super+Alt+O",
   "panel.title": "OpenVPN 3",
   "panel.connected": "Connected",
   "panel.paused": "Paused",
@@ -16,7 +17,7 @@
     "one": "%1 Profile",
     "other": "%1 Profiles"
   },
-  "panel.noProfiles": "No OpenVPN 3 profiles imported. Use: openvpn3 config-import --config <file.ovpn>",
+  "panel.noProfiles": "No OpenVPN 3 profiles imported. Click + or press 'a' to import an .ovpn file.",
   "panel.noSessions": "No active VPN sessions. Select a profile below to connect.",
   "panel.missingBinary": "Could not run `%1`. Install OperetTUI on PATH or set the executable path in widget settings.",
   "panel.refreshTooltip": "Refresh status (r)",
@@ -38,5 +39,20 @@
   "panel.disconnectingAction": "Disconnecting %1…",
   "panel.pausingAction": "Pausing %1…",
   "panel.resumingAction": "Resuming %1…",
-  "panel.restartingAction": "Restarting %1…"
+  "panel.restartingAction": "Restarting %1…",
+  "panel.importTooltip": "Import profile (a)",
+  "panel.importPickerTitle": "Import OpenVPN Profile",
+  "panel.importPickerFilter": "OpenVPN profiles",
+  "panel.importFormTitle": "Import .ovpn Profile",
+  "panel.importPathPlaceholder": "/path/to/profile.ovpn",
+  "panel.importNamePlaceholder": "Profile name (optional)",
+  "panel.importNameDefault": "Default: %1",
+  "panel.importPersistentLabel": "Persistent profile",
+  "panel.importSubmit": "Import",
+  "panel.cancel": "Cancel",
+  "panel.importingAction": "Importing %1…",
+  "panel.removeProfileTooltip": "Remove profile (x)",
+  "panel.removeConfirmMessage": "Remove OpenVPN profile \"%1\"?",
+  "panel.removeConfirmButton": "Remove",
+  "panel.removingAction": "Removing %1…"
 }
