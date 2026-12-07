@@ -1678,7 +1678,7 @@ mod tests {
         // Validation error keeps modal open
         app.handle_key(press(KeyCode::Char('i')));
         let cmds = app.handle_key(press(KeyCode::Enter));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(
             app.import_modal
                 .as_ref()

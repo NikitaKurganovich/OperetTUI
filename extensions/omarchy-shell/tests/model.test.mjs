@@ -262,4 +262,11 @@ test("markup-shaped profile names are neutralized when summarized for tooltips",
   const tip = Model.summarizeTooltip({ installed: true, sessions: parsed.data.sessions, stats: {} });
   assert.ok(!tip.includes("<img"));
   assert.ok(tip.includes("&lt;img"));
+
+  const tipWithHint = Model.summarizeTooltip(
+    { installed: true, sessions: [], stats: {} },
+    { disconnected: "Disconnected", shortcutHint: "Shortcut: <b>Super+Alt+O</b>" },
+  );
+  assert.ok(!tipWithHint.includes("<b>"));
+  assert.ok(tipWithHint.includes("&lt;b&gt;Super+Alt+O&lt;/b&gt;"));
 });

@@ -348,36 +348,43 @@ function pickQuickToggleAction(state) {
 
 function summarizeTooltip(state, labels) {
   var l = labels || {}
-  if (!state || state.installed === false) {
-    return neutralizeMarkup(l.notInstalled || "OperetTUI: operettui binary not found")
-  }
-
-  var sessions = Array.isArray(state.sessions) ? state.sessions : []
-  var stats = state.stats && typeof state.stats === "object" ? state.stats : {}
-
-  if (sessions.length === 0) {
-    if (state.lastError) {
-      var errMsg = clampString(state.lastError, 160)
-      return neutralizeMarkup((l.errorPrefix || "OpenVPN 3 error: ") + errMsg)
-    }
-    return neutralizeMarkup(l.disconnected || "OpenVPN 3: Disconnected")
-  }
-
   var lines = []
-  for (var i = 0; i < sessions.length && i < 4; i++) {
-    var s = sessions[i]
-    var head = clampString(s.configName, 64)
-    if (s.device) head += " (" + clampString(s.device, 16) + ")"
-    head += " — " + clampString(s.statusKind, 24)
-    var st = stats[s.path]
-    if (st) {
-      head += " [↓ " + formatBytes(st.tunBytesIn || st.bytesIn) + " ↑ " + formatBytes(st.tunBytesOut || st.bytesOut) + "]"
+
+  if (!state || state.installed === false) {
+    lines.push(l.notInstalled || "OperetTUI: operettui binary not found")
+  } else {
+    var sessions = Array.isArray(state.sessions) ? state.sessions : []
+    var stats = state.stats && typeof state.stats === "object" ? state.stats : {}
+
+    if (sessions.length === 0) {
+      if (state.lastError) {
+        var errMsg = clampString(state.lastError, 160)
+        lines.push((l.errorPrefix || "OpenVPN 3 error: ") + errMsg)
+      } else {
+        lines.push(l.disconnected || "OpenVPN 3: Disconnected")
+      }
+    } else {
+      for (var i = 0; i < sessions.length && i < 4; i++) {
+        var s = sessions[i]
+        var head = clampString(s.configName, 64)
+        if (s.device) head += " (" + clampString(s.device, 16) + ")"
+        head += " — " + clampString(s.statusKind, 24)
+        var st = stats[s.path]
+        if (st) {
+          head += " [↓ " + formatBytes(st.tunBytesIn || st.bytesIn) + " ↑ " + formatBytes(st.tunBytesOut || st.bytesOut) + "]"
+        }
+        lines.push(head)
+      }
+
+      if (sessions.length > 4) {
+        lines.push("+" + (sessions.length - 4) + " more")
+      }
     }
-    lines.push(head)
   }
 
-  if (sessions.length > 4) {
-    lines.push("+" + (sessions.length - 4) + " more")
+  var shortcutHint = clampString(l.shortcutHint, 64)
+  if (shortcutHint !== "") {
+    lines.push(shortcutHint)
   }
 
   return neutralizeMarkup(lines.join("\n"))

@@ -75,18 +75,17 @@ Enable users to import new `.ovpn` configuration profiles, remove unused profile
 6. **Installer Upgrade Support & Built-in Update Check**:
    - Embedded build commit metadata (`build.rs`), `operettui update [--check] [--force] [--with-omarchy] [--json]` (`src/update.rs`), and `--upgrade` / `--check` / `--force` support with atomic replacement in `install.sh` and `extensions/omarchy-shell/install.sh`, verified by `tests/install_scripts.sh`.
 
-### Milestone A4 — Omarchy Global Keybinding & Quick-Toggle Shortcut (Next)
+### Milestone A4 — Omarchy Global Keybinding & Quick-Toggle Shortcut (Completed)
 Add global Hyprland shortcut support for the Omarchy Shell extension (`io.github.nikitakurganovich.operettui`):
 - **Verified conflict-free defaults** (checked against Omarchy's default bindings in `/usr/share/omarchy/default/hypr/bindings/`, where `SUPER + O`, `SUPER + SHIFT + O`, and `SUPER + CTRL + O` are already assigned):
-  - `SUPER + ALT + O`: Toggle the OperetTUI VPN popup/panel (`{ ipc = "io.github.nikitakurganovich.operettui.toggle" }`, or `{ panel = "io.github.nikitakurganovich.operettui" }` when backed by a `panel` entrypoint -> `omarchy-shell shell toggle io.github.nikitakurganovich.operettui`).
-  - `SUPER + CTRL + ALT + O` (optional): Trigger quick connect/disconnect without opening the popup (`{ ipc = "io.github.nikitakurganovich.operettui.quickToggle" }`).
+  - `SUPER + ALT + O`: Toggle the OperetTUI VPN popup/panel (`{ panel = "io.github.nikitakurganovich.operettui" }` -> `omarchy-shell shell toggle io.github.nikitakurganovich.operettui`, routing to the focused monitor's bar widget).
+  - `SUPER + CTRL + ALT + O`: Trigger quick connect/disconnect without opening the popup (`{ ipc = "io.github.nikitakurganovich.operettui.quickToggle" }`).
 - **Extension IPC & Panel Wiring (`extensions/omarchy-shell/`)**:
-  - Expose `IpcHandler` methods (`toggle`, `quickToggle`, `refresh`) in `extensions/omarchy-shell/` so Omarchy `bindings.lua` `{ ipc = ... }` actions work cleanly from Hyprland.
-- **Installer Opt-In (`--bind-shortcut`)**:
-  - Extend `install.sh` (`--with-omarchy --bind-shortcut`) and `extensions/omarchy-shell/install.sh` (`--bind-shortcut`) to optionally append an idempotent managed binding block to `~/.config/hypr/bindings.lua`, checking first for any existing `SUPER + ALT + O` collision before writing.
+  - `ShellIpc` exposes `toggle`, `quickToggle` (returning `triggerQuickToggle()` boolean result), `refresh`, `openTui`, and `status`.
+- **Installer Opt-In (`--bind-shortcut` / `--unbind-shortcut`)**:
+  - Extended `install.sh` (`--bind-shortcut` / `--unbind-shortcut`) and `extensions/omarchy-shell/install.sh` to atomically manage a `-- operettui` / `-- end operettui` block in `~/.config/hypr/bindings.lua`, skipping existing conflicting bindings, checking syntax via `luac -p` when available, and reloading Hyprland.
 - **Documentation & Verification**:
-  - Show the active shortcut hint in the plugin header tooltip and README.
-  - Validate Hyprland Lua syntax, check IPC dispatch locally, and verify panel rendering with `omarchy agent look plugin`.
+  - Added the shortcut hint (`bar.shortcutHint`) in the bar icon tooltip, updated `README.md`, and added idempotency/conflict/unbind coverage in `tests/install_scripts.sh`.
 
 ---
 

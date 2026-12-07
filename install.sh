@@ -18,6 +18,8 @@ BAR_SECTION=""
 UPGRADE_MODE=0
 CHECK_MODE=0
 FORCE_BUILD=0
+BIND_SHORTCUT=0
+UNBIND_SHORTCUT=0
 
 usage() {
   cat <<'USAGE'
@@ -40,6 +42,8 @@ Options:
   --with-omarchy        Install or upgrade the Omarchy Shell bar plugin into ~/.config/omarchy/plugins/
   --enable              Enable the Omarchy plugin after installation (implies --with-omarchy)
   --section <SECTION>   Bar section (left|centerBegin|center|centerEnd|tray|right; implies --with-omarchy --enable)
+  --bind-shortcut       Add SUPER+ALT+O and SUPER+CTRL+ALT+O shortcuts to Hyprland bindings.lua (implies --with-omarchy)
+  --unbind-shortcut     Remove the managed OperetTUI shortcuts from Hyprland bindings.lua (implies --with-omarchy)
   --upgrade, --update   Upgrade existing binary (auto-detects install dir and installed Omarchy plugin)
   --check, --check-update
                         Check installed version/commit against target ref without modifying files
@@ -115,6 +119,18 @@ while (( $# > 0 )); do
       FORCE_BUILD=1
       shift
       ;;
+    --bind-shortcut)
+      BIND_SHORTCUT=1
+      WITH_OMARCHY=1
+      WITH_OMARCHY_EXPLICIT=1
+      shift
+      ;;
+    --unbind-shortcut)
+      UNBIND_SHORTCUT=1
+      WITH_OMARCHY=1
+      WITH_OMARCHY_EXPLICIT=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -134,6 +150,11 @@ fi
 
 if (( UPGRADE_MODE && CHECK_MODE )); then
   echo "error: --upgrade and --check cannot be used together" >&2
+  exit 1
+fi
+
+if (( BIND_SHORTCUT && UNBIND_SHORTCUT )); then
+  echo "error: --bind-shortcut and --unbind-shortcut cannot be used together" >&2
   exit 1
 fi
 
@@ -436,7 +457,7 @@ else
     exit 0
   fi
 
-  if (( ! FORCE_BUILD && BINARY_UP_TO_DATE )) && (( ! WITH_OMARCHY || PLUGIN_UP_TO_DATE )); then
+  if (( ! FORCE_BUILD && BINARY_UP_TO_DATE )) && (( ! WITH_OMARCHY || PLUGIN_UP_TO_DATE )) && (( ! BIND_SHORTCUT && ! UNBIND_SHORTCUT )); then
     echo "operettui is already up to date (${REMOTE_SHA:0:12})."
     exit 0
   fi
@@ -561,6 +582,11 @@ if (( WITH_OMARCHY )); then
   fi
   if [[ -n "$BUILT_COMMIT" ]]; then
     OMARCHY_ARGS+=(--commit "$BUILT_COMMIT")
+  fi
+  if (( BIND_SHORTCUT )); then
+    OMARCHY_ARGS+=(--bind-shortcut)
+  elif (( UNBIND_SHORTCUT )); then
+    OMARCHY_ARGS+=(--unbind-shortcut)
   fi
   "$SRC_DIR/extensions/omarchy-shell/install.sh" "${OMARCHY_ARGS[@]}" </dev/null
 elif [[ -d "$PLUGIN_DIR" ]]; then

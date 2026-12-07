@@ -105,13 +105,13 @@ omarchy plugin add https://github.com/NikitaKurganovich/OperetTUI.git --enable
 ### Install Locally from This Checkout
 
 ```bash
-./install.sh --system --with-omarchy --enable --section right
+./install.sh --with-omarchy --enable --section right --bind-shortcut
 ```
 
-Or invoke the plugin installer directly (accepts `--system`, `--prefix <DIR>`, or `--skip-cargo-install` if `operettui` is already on `PATH`; the plugin itself installs per-user into `~/.config/omarchy/plugins/io.github.nikitakurganovich.operettui`):
+Pass `--system` if you prefer `/usr/local/bin` over `~/.local/bin`, or invoke the plugin installer directly (accepts `--system`, `--prefix <DIR>`, `--skip-cargo-install`, `--bind-shortcut`, and `--unbind-shortcut`; the plugin itself installs per-user into `~/.config/omarchy/plugins/io.github.nikitakurganovich.operettui`):
 
 ```bash
-./extensions/omarchy-shell/install.sh --system --enable --section right
+./extensions/omarchy-shell/install.sh --enable --section right --bind-shortcut
 ```
 
 ### Bar, Popup & Shortcut Controls
@@ -119,7 +119,7 @@ Or invoke the plugin installer directly (accepts `--system`, `--prefix <DIR>`, o
 - **Bar Left Click**: Open keyboard-navigable VPN popup (`j`/`k`/arrows, `Enter`/`Space`, `a` import profile, `x`/`Del` remove inactive profile, `p` pause/resume, `R` restart, `d` disconnect, `r` refresh, `o` open OperetTUI, `Esc` close)
 - **Bar Right Click**: Quick toggle (disconnect active session, resume paused session, or connect most recently used profile)
 - **Bar Middle Click**: Refresh VPN status immediately
-- **Global Shortcut (Planned — [Milestone A4](docs/PLAN.md))**: `SUPER + ALT + O` to toggle the VPN popup (`SUPER + CTRL + ALT + O` for quick-toggle) — verified conflict-free against Omarchy's built-in `SUPER + O`, `SUPER + SHIFT + O`, and `SUPER + CTRL + O` bindings, with `--bind-shortcut` installer support tracked in Milestone A4.
+- **Global Shortcuts (`--bind-shortcut` / `--unbind-shortcut`)**: `SUPER + ALT + O` toggles the VPN popup (`{ panel = "io.github.nikitakurganovich.operettui" }`), and `SUPER + CTRL + ALT + O` triggers quick-toggle (`{ ipc = "io.github.nikitakurganovich.operettui.quickToggle" }`) in `~/.config/hypr/bindings.lua` (collision-checked against existing bindings).
 
 ## Keybindings (TUI)
 

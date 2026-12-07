@@ -76,7 +76,8 @@ Panel {
   }, {
     notInstalled: strings.t("bar.notInstalled"),
     disconnected: strings.t("bar.disconnected"),
-    errorPrefix: strings.t("bar.errorPrefix")
+    errorPrefix: strings.t("bar.errorPrefix"),
+    shortcutHint: strings.t("bar.shortcutHint")
   })
 
   function ensureCursor() {
@@ -177,7 +178,7 @@ Panel {
   }
 
   function triggerQuickToggle() {
-    vpn.quickToggle({
+    return vpn.quickToggle({
       connecting: strings.t("panel.connectingAction").arg(vpn.primaryProfileName || "VPN"),
       disconnecting: strings.t("panel.disconnectingAction").arg(vpn.primaryProfileName || "VPN"),
       resuming: strings.t("panel.resumingAction").arg(vpn.primaryProfileName || "VPN")

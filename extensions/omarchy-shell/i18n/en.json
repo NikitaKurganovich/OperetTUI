@@ -2,6 +2,7 @@
   "bar.notInstalled": "OperetTUI binary not found",
   "bar.disconnected": "OpenVPN 3: Disconnected",
   "bar.errorPrefix": "OpenVPN 3 error: ",
+  "bar.shortcutHint": "Shortcut: Super+Alt+O",
   "panel.title": "OpenVPN 3",
   "panel.connected": "Connected",
   "panel.paused": "Paused",
