@@ -191,9 +191,15 @@ Crossterm, Ratatui, or direct filesystem discovery leak into core.
 
 Backend capabilities reach `App` at startup and gate unsupported interactive
 actions, footer hints, help entries, stats, and log attachment. Public headless
-JSON remains stable (`path` and uppercase stats fields), while core uses opaque
-typed IDs and neutral domain models. Configurable TOML navigation/hot reload is
-a separate future milestone; current keybindings remain the fixed set above.
+JSON retains its established field names (`path` and uppercase stats keys),
+while core uses opaque typed IDs and neutral domain models. Only documented
+session-stat metrics are emitted; unknown backend-specific fields are no longer
+round-tripped (the bundled extension consumes only documented metrics).
+Headless target resolution lists backend items and compares their opaque IDs
+rather than special-casing OpenVPN D-Bus prefixes.
+
+Configurable TOML navigation/hot reload is a separate future milestone; current
+keybindings remain the fixed set above.
 
 ## Development Checks
 

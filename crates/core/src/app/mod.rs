@@ -730,7 +730,7 @@ impl App {
         }
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.should_quit = true;
+            self.request_quit();
             return Vec::new();
         }
 
@@ -754,7 +754,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => {
-                self.should_quit = true;
+                self.request_quit();
                 Vec::new()
             }
             KeyCode::Char('?') => {

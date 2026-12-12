@@ -26,11 +26,13 @@ use operettui_core::domain::{
 };
 use operettui_core::error::{Error, Result};
 
-/// Expands a leading `~` or `~/...` component using `$HOME`.
+/// Expands a leading `~` or `~/...` component using `$HOME` or `%USERPROFILE%`.
 #[must_use]
 pub fn expand_tilde_path(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~")
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
     {
         if rest.as_os_str().is_empty() {
             return PathBuf::from(home);

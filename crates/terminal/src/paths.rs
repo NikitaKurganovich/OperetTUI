@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use operettui_core::ports::{ImportPathPort, PortDirEntry};
 
-/// `ImportPathPort` backed by the local filesystem and `$HOME`.
+/// `ImportPathPort` backed by the local filesystem and the user's home directory.
 #[derive(Debug, Default)]
 pub struct LocalImportPaths;
 
 impl ImportPathPort for LocalImportPaths {
     fn home_dir(&self) -> Option<PathBuf> {
         std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
     }

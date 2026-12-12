@@ -10,7 +10,8 @@ pub enum Error {
     Core(#[from] operettui_core::error::Error),
 
     /// An executable required by a CLI operation could not be found.
-    #[error("required binary not found: `{binary}`")]
+    /// The legacy wording is retained for output compatibility.
+    #[error("openvpn3 binary not found: `{binary}`")]
     BinaryNotFound { binary: String },
 
     /// A Git or installer subprocess exited unsuccessfully.
@@ -30,7 +31,7 @@ pub enum Error {
     TargetNotFound { kind: String, target: String },
 
     /// A configuration or session target matched multiple items.
-    #[error("ambiguous {kind} `{target}` matched {matches} items; pass a unique id")]
+    #[error("ambiguous {kind} `{target}` matched {matches} items; pass the full D-Bus path")]
     AmbiguousTarget {
         kind: String,
         target: String,
@@ -52,3 +53,28 @@ pub enum Error {
 
 /// Convenience result alias for CLI operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn preserves_legacy_target_and_binary_error_messages() {
+        assert_eq!(
+            Error::BinaryNotFound {
+                binary: "/missing/git".to_string(),
+            }
+            .to_string(),
+            "openvpn3 binary not found: `/missing/git`"
+        );
+        assert_eq!(
+            Error::AmbiguousTarget {
+                kind: "config".to_string(),
+                target: "Office".to_string(),
+                matches: 2,
+            }
+            .to_string(),
+            "ambiguous config `Office` matched 2 items; pass the full D-Bus path"
+        );
+    }
+}
