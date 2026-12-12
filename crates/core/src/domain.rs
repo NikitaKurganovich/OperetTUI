@@ -1,22 +1,76 @@
 use std::collections::BTreeMap;
+use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+/// Macro generating an opaque, backend-issued identifier newtype.
+macro_rules! backend_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Creates an identifier from a backend-issued opaque string.
+            #[must_use]
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            /// Returns the opaque identifier as a string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl Display for $name {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_string())
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+    };
+}
+
+backend_id!(
+    ConfigId,
+    "Opaque configuration-profile identifier issued by a backend."
+);
+backend_id!(SessionId, "Opaque session identifier issued by a backend.");
+
+// ---------------------------------------------------------------------------
+// Domain models (platform-neutral; no Serde/wire representation in core)
+// ---------------------------------------------------------------------------
 
 /// Access control list metadata associated with an imported configuration profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigAcl {
     pub owner: String,
-    #[serde(default)]
     pub locked_down: bool,
-    #[serde(default)]
     pub public_access: bool,
 }
 
-/// An `OpenVPN` 3 configuration profile returned by `openvpn3 configs-list --json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A configuration profile known to the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigProfile {
-    pub path: String,
+    pub id: ConfigId,
     pub name: String,
     pub imported: Option<String>,
     pub imported_tstamp: Option<u64>,
@@ -30,8 +84,8 @@ pub struct ConfigProfile {
     pub acl: Option<ConfigAcl>,
 }
 
-/// Normalized state derived from `openvpn3 sessions-list` status text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Normalized state derived from a backend session status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatusKind {
     Connected,
     Paused,
@@ -43,7 +97,7 @@ pub enum SessionStatusKind {
 }
 
 impl SessionStatusKind {
-    /// Classifies an `OpenVPN` 3 session status line into a normalized status kind.
+    /// Classifies a backend session status line into a normalized status kind.
     #[must_use]
     pub fn from_status_text(status: &str) -> Self {
         let lower = status.trim().to_ascii_lowercase();
@@ -105,10 +159,10 @@ impl SessionStatusKind {
     }
 }
 
-/// A live `OpenVPN` 3 VPN session parsed from `openvpn3 sessions-list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A live VPN session known to the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
-    pub path: String,
+    pub id: SessionId,
     pub config_name: String,
     pub created: Option<String>,
     pub pid: Option<u32>,
@@ -119,34 +173,26 @@ pub struct Session {
     pub status_kind: SessionStatusKind,
 }
 
-/// Per-session traffic and health statistics from `openvpn3 session-stats --json`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Per-session traffic and health statistics (supported metrics only).
+///
+/// Unknown backend-specific fields are intentionally not retained in core;
+/// if a future consumer needs them, enrich the CLI DTO in an adapter rather
+/// than reintroducing untyped JSON here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionStats {
-    #[serde(rename = "BYTES_IN", default)]
     pub bytes_in: u64,
-    #[serde(rename = "BYTES_OUT", default)]
     pub bytes_out: u64,
-    #[serde(rename = "PACKETS_IN", default)]
     pub packets_in: u64,
-    #[serde(rename = "PACKETS_OUT", default)]
     pub packets_out: u64,
-    #[serde(rename = "TUN_BYTES_IN", default)]
     pub tun_bytes_in: u64,
-    #[serde(rename = "TUN_BYTES_OUT", default)]
     pub tun_bytes_out: u64,
-    #[serde(rename = "TUN_PACKETS_IN", default)]
     pub tun_packets_in: u64,
-    #[serde(rename = "TUN_PACKETS_OUT", default)]
     pub tun_packets_out: u64,
-    #[serde(rename = "KEEPALIVE_TIMEOUT", default)]
     pub keepalive_timeout: u64,
-    #[serde(rename = "N_RECONNECT", default)]
     pub n_reconnect: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-/// Session lifecycle operations supported by `openvpn3 session-manage`.
+/// Session lifecycle operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAction {
     Pause,
@@ -156,17 +202,6 @@ pub enum SessionAction {
 }
 
 impl SessionAction {
-    /// Returns the CLI flag passed to `openvpn3 session-manage`.
-    #[must_use]
-    pub const fn as_flag(self) -> &'static str {
-        match self {
-            Self::Pause => "--pause",
-            Self::Resume => "--resume",
-            Self::Restart => "--restart",
-            Self::Disconnect => "--disconnect",
-        }
-    }
-
     /// Returns a human-readable verb describing the action.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -185,8 +220,8 @@ impl SessionAction {
     }
 }
 
-/// Severity level classified from an `openvpn3 log` line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Severity level classified from a backend log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
     Error,
     Warn,
@@ -196,8 +231,8 @@ pub enum LogLevel {
     Plain,
 }
 
-/// Parameters for importing an `.ovpn` configuration profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Parameters for importing a configuration profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfigRequest {
     pub file_path: PathBuf,
     pub name: Option<String>,
@@ -205,15 +240,25 @@ pub struct ImportConfigRequest {
     pub tags: Vec<String>,
 }
 
-/// Result returned after importing a configuration profile into `OpenVPN` 3.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result returned after importing a configuration profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedConfig {
-    pub path: String,
+    pub id: ConfigId,
     pub name: String,
 }
 
-/// Capabilities supported by a concrete [`super::OpenVpn3Backend`] implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Typed outcome of a backend lifecycle action (start / manage / remove / rename).
+///
+/// The backend returns structured data; user-facing message selection belongs
+/// to the application/CLI presentation layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOutcome {
+    /// Backend-reported detail (e.g. trimmed process output); may be empty.
+    pub message: String,
+}
+
+/// Capabilities supported by a concrete [`crate::backend::VpnBackend`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct BackendCapabilities {
     pub pause_resume: bool,
@@ -226,31 +271,42 @@ pub struct BackendCapabilities {
     pub manage_config: bool,
 }
 
-/// Aggregated status snapshot emitted by `operettui status --json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl BackendCapabilities {
+    /// All capabilities supported (default for `App::new()` before a backend is attached).
+    #[must_use]
+    pub const fn permissive() -> Self {
+        Self {
+            pause_resume: true,
+            restart: true,
+            session_stats: true,
+            multi_session: true,
+            live_logs: true,
+            import_config: true,
+            remove_config: true,
+            manage_config: true,
+        }
+    }
+}
+
+/// Aggregated status snapshot collected from a backend (domain form).
+///
+/// Serialization into the public `operettui status --json` shape is done by
+/// the CLI adapter's output DTOs.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatusSnapshot {
     pub version: Option<String>,
     pub backend: String,
     pub capabilities: BackendCapabilities,
     pub configs: Vec<ConfigProfile>,
     pub sessions: Vec<Session>,
-    pub stats: BTreeMap<String, SessionStats>,
+    pub stats: BTreeMap<SessionId, SessionStats>,
     pub connected_count: usize,
     pub paused_count: usize,
     pub errors: Vec<String>,
 }
 
-/// Structured result emitted by headless session control subcommands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandOutcome {
-    pub ok: bool,
-    pub action: String,
-    pub target: String,
-    pub message: String,
-}
-
-/// A single log line received from `openvpn3 log`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A single log line received from a backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub raw: String,
     pub level: LogLevel,

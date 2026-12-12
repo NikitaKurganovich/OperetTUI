@@ -61,7 +61,7 @@ pub enum Commands {
         #[arg(long = "no-stats")]
         no_stats: bool,
     },
-    /// Start a VPN session from a configuration name or D-Bus path.
+    /// Start a VPN session from a configuration id or name.
     Connect {
         /// Configuration profile name or D-Bus configuration path.
         target: String,
@@ -71,7 +71,7 @@ pub enum Commands {
     },
     /// Disconnect an active VPN session by path, config name, or tunnel device.
     Disconnect {
-        /// Session D-Bus path, configuration name, or interface (e.g. `tun0`).
+        /// Session id, configuration name, or interface (e.g. `tun0`).
         target: String,
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -79,7 +79,7 @@ pub enum Commands {
     },
     /// Pause an active VPN session by path, config name, or tunnel device.
     Pause {
-        /// Session D-Bus path, configuration name, or interface (e.g. `tun0`).
+        /// Session id, configuration name, or interface (e.g. `tun0`).
         target: String,
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -87,7 +87,7 @@ pub enum Commands {
     },
     /// Resume a paused VPN session by path, config name, or tunnel device.
     Resume {
-        /// Session D-Bus path, configuration name, or interface (e.g. `tun0`).
+        /// Session id, configuration name, or interface (e.g. `tun0`).
         target: String,
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -95,7 +95,7 @@ pub enum Commands {
     },
     /// Restart an active VPN session by path, config name, or tunnel device.
     Restart {
-        /// Session D-Bus path, configuration name, or interface (e.g. `tun0`).
+        /// Session id, configuration name, or interface (e.g. `tun0`).
         target: String,
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -162,7 +162,7 @@ pub enum ConfigCommands {
     },
     /// Remove an imported configuration profile.
     Remove {
-        /// Configuration D-Bus path or profile name.
+        /// Configuration id or profile name.
         target: String,
         /// Output machine-readable JSON.
         #[arg(long)]
@@ -170,7 +170,7 @@ pub enum ConfigCommands {
     },
     /// Rename an imported configuration profile.
     Rename {
-        /// Configuration D-Bus path or profile name.
+        /// Configuration id or profile name.
         target: String,
         /// New profile name.
         new_name: String,

@@ -6,11 +6,20 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::app::App;
-use crate::app::action::{BackendCommand, BackendEvent};
-use crate::cli::Cli;
+use operettui_core::app::App;
+
 use crate::error::Result;
-use crate::openvpn3::OpenVpn3Backend;
+use crate::input::map_key_event;
+use crate::paths::LocalImportPaths;
+use operettui_core::app::action::{BackendCommand, BackendEvent};
+use operettui_core::backend::VpnBackend;
+
+/// Runtime knobs for the interactive runner, supplied by the composition root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerOptions {
+    pub refresh_interval: Duration,
+    pub log_level: u8,
+}
 
 const UI_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -33,12 +42,13 @@ impl Drop for TerminalGuard {
 }
 
 /// Runs the interactive Ratatui event loop until the user quits or a termination signal arrives.
-pub async fn run(cli: Cli, backend: Arc<dyn OpenVpn3Backend>) -> Result<()> {
+pub async fn run(options: RunnerOptions, backend: Arc<dyn VpnBackend>) -> Result<()> {
     let mut guard = TerminalGuard::new();
-    let mut app = App::new();
+    let mut app = App::with_import_paths(Arc::new(LocalImportPaths));
+    app.set_capabilities(backend.capabilities());
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let mut active_log_task: Option<(String, JoinHandle<()>)> = None;
+    let mut active_log_task: Option<(operettui_core::domain::SessionId, JoinHandle<()>)> = None;
 
     let initial_cmds = {
         let mut cmds = vec![BackendCommand::FetchVersion];
@@ -48,13 +58,13 @@ pub async fn run(cli: Cli, backend: Arc<dyn OpenVpn3Backend>) -> Result<()> {
     dispatch_commands(
         initial_cmds,
         &backend,
-        &cli,
+        &options,
         &event_tx,
         &mut active_log_task,
     );
 
     let mut term_events = EventStream::new();
-    let mut refresh_ticker = tokio::time::interval(cli.refresh_interval());
+    let mut refresh_ticker = tokio::time::interval(options.refresh_interval);
     refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip immediate first tick since initial RefreshAll was already dispatched.
     refresh_ticker.tick().await;
@@ -64,13 +74,15 @@ pub async fn run(cli: Cli, backend: Arc<dyn OpenVpn3Backend>) -> Result<()> {
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let mut sigterm = ();
 
     guard
         .terminal
         .draw(|frame| crate::ui::render(frame, &app))?;
 
     loop {
-        if app.should_quit {
+        if app.should_quit() {
             break;
         }
 
@@ -80,8 +92,8 @@ pub async fn run(cli: Cli, backend: Arc<dyn OpenVpn3Backend>) -> Result<()> {
             maybe_term = term_events.next() => {
                 match maybe_term {
                     Some(Ok(Event::Key(key))) => {
-                        let cmds = app.handle_key(key);
-                        dispatch_commands(cmds, &backend, &cli, &event_tx, &mut active_log_task);
+                        let cmds = app.handle_key(map_key_event(key));
+                        dispatch_commands(cmds, &backend, &options, &event_tx, &mut active_log_task);
                         needs_redraw = true;
                     }
                     Some(Ok(Event::Resize(_, _))) => {
@@ -92,40 +104,40 @@ pub async fn run(cli: Cli, backend: Arc<dyn OpenVpn3Backend>) -> Result<()> {
                         return Err(err.into());
                     }
                     None => {
-                        app.should_quit = true;
+                        app.request_quit();
                     }
                 }
             }
             maybe_backend = event_rx.recv() => {
                 if let Some(event) = maybe_backend {
                     let cmds = app.apply_backend_event(event, Instant::now());
-                    dispatch_commands(cmds, &backend, &cli, &event_tx, &mut active_log_task);
+                    dispatch_commands(cmds, &backend, &options, &event_tx, &mut active_log_task);
                     needs_redraw = true;
                 }
             }
             _ = refresh_ticker.tick() => {
                 let cmds = app.tick(Instant::now());
                 if !cmds.is_empty() {
-                    dispatch_commands(cmds, &backend, &cli, &event_tx, &mut active_log_task);
+                    dispatch_commands(cmds, &backend, &options, &event_tx, &mut active_log_task);
                     needs_redraw = true;
                 }
             }
             _ = ui_ticker.tick() => {
-                let had_toast = app.toast.is_some();
+                let had_toast = app.toast().is_some();
                 app.expire_toast(Instant::now());
-                if had_toast && app.toast.is_none() {
+                if had_toast && app.toast().is_none() {
                     needs_redraw = true;
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                app.should_quit = true;
+                app.request_quit();
             }
             () = wait_sigterm(&mut sigterm) => {
-                app.should_quit = true;
+                app.request_quit();
             }
         }
 
-        if app.should_quit {
+        if app.should_quit() {
             break;
         }
 
@@ -155,10 +167,10 @@ async fn wait_sigterm(_signal: &mut ()) {
 
 fn dispatch_commands(
     commands: Vec<BackendCommand>,
-    backend: &Arc<dyn OpenVpn3Backend>,
-    cli: &Cli,
+    backend: &Arc<dyn VpnBackend>,
+    options: &RunnerOptions,
     tx: &mpsc::UnboundedSender<BackendEvent>,
-    active_log_task: &mut Option<(String, JoinHandle<()>)>,
+    active_log_task: &mut Option<(operettui_core::domain::SessionId, JoinHandle<()>)>,
 ) {
     for cmd in commands {
         match cmd {
@@ -171,17 +183,20 @@ fn dispatch_commands(
                 });
             }
             BackendCommand::RefreshAll {
-                selected_session_path,
+                selected_session_id,
             } => {
                 let backend = Arc::clone(backend);
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let (configs, sessions) =
                         tokio::join!(backend.list_configs(), backend.list_sessions());
-                    let stats = match (&selected_session_path, &sessions) {
-                        (Some(path), Ok(list)) if list.iter().any(|s| &s.path == path) => {
-                            let res = backend.session_stats(path).await;
-                            Some((path.clone(), res))
+                    let stats = match (&selected_session_id, &sessions) {
+                        (Some(id), Ok(list))
+                            if backend.capabilities().session_stats
+                                && list.iter().any(|s| &s.id == id) =>
+                        {
+                            let res = backend.session_stats(id).await;
+                            Some((id.clone(), res))
                         }
                         _ => None,
                     };
@@ -193,13 +208,13 @@ fn dispatch_commands(
                 });
             }
             BackendCommand::StartSession {
-                config_path,
+                config_id,
                 config_name,
             } => {
                 let backend = Arc::clone(backend);
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let result = backend.start_session(&config_path).await;
+                    let result = backend.start_session(&config_id).await;
                     let _ = tx.send(BackendEvent::ActionFinished {
                         description: format!("Start {config_name}"),
                         result,
@@ -207,7 +222,7 @@ fn dispatch_commands(
                 });
             }
             BackendCommand::ManageSession {
-                session_path,
+                session_id,
                 config_name,
                 action,
             } => {
@@ -221,7 +236,7 @@ fn dispatch_commands(
                         "disconnect" => "Disconnect",
                         other => other,
                     };
-                    let result = backend.manage_session(&session_path, action).await;
+                    let result = backend.manage_session(&session_id, action).await;
                     let _ = tx.send(BackendEvent::ActionFinished {
                         description: format!("{verb} {config_name}"),
                         result,
@@ -237,22 +252,22 @@ fn dispatch_commands(
                 });
             }
             BackendCommand::RemoveConfig {
-                config_path,
+                config_id,
                 config_name,
             } => {
                 let backend = Arc::clone(backend);
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let result = backend.remove_config(&config_path).await;
+                    let result = backend.remove_config(&config_id).await;
                     let _ = tx.send(BackendEvent::ActionFinished {
                         description: format!("Remove {config_name}"),
                         result,
                     });
                 });
             }
-            BackendCommand::AttachLogs { session_path } => {
+            BackendCommand::AttachLogs { session_id } => {
                 if let Some((current_path, handle)) = active_log_task.as_ref()
-                    && session_path.as_deref() == Some(current_path.as_str())
+                    && session_id.as_ref() == Some(current_path)
                     && !handle.is_finished()
                 {
                     continue;
@@ -262,18 +277,18 @@ fn dispatch_commands(
                     handle.abort();
                 }
 
-                if let Some(path) = session_path {
+                if let Some(id) = session_id {
                     let backend = Arc::clone(backend);
                     let tx = tx.clone();
-                    let log_level = cli.log_level;
-                    let target_path = path.clone();
+                    let log_level = options.log_level;
+                    let target_id = id.clone();
                     let handle = tokio::spawn(async move {
-                        match backend.stream_logs(&target_path, log_level).await {
+                        match backend.stream_logs(&target_id, log_level).await {
                             Ok(mut stream) => {
-                                while let Some(entry) = stream.recv().await {
+                                while let Some(entry) = stream.next().await {
                                     if tx
                                         .send(BackendEvent::LogReceived {
-                                            session_path: target_path.clone(),
+                                            session_id: target_id.clone(),
                                             entry,
                                         })
                                         .is_err()
@@ -282,19 +297,19 @@ fn dispatch_commands(
                                     }
                                 }
                                 let _ = tx.send(BackendEvent::LogStreamEnded {
-                                    session_path: target_path,
+                                    session_id: target_id,
                                     reason: None,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(BackendEvent::LogStreamEnded {
-                                    session_path: target_path,
+                                    session_id: target_id,
                                     reason: Some(err.to_string()),
                                 });
                             }
                         }
                     });
-                    *active_log_task = Some((path, handle));
+                    *active_log_task = Some((id, handle));
                 }
             }
         }

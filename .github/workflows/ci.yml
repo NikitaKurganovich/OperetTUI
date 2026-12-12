@@ -7,8 +7,12 @@ on:
 
 jobs:
   check:
-    name: Check, lint, and test
-    runs-on: ubuntu-latest
+    name: Check, lint, and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,16 +25,18 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
       - name: Run Omarchy extension model tests
         run: node --test extensions/omarchy-shell/tests/model.test.mjs
       - name: Check and test installation scripts
+        if: runner.os == 'Linux'
         run: |
           bash -n install.sh extensions/omarchy-shell/install.sh
           bash tests/install_scripts.sh
       - name: Validate Omarchy manifest and entry points
+        if: runner.os == 'Linux'
         run: |
           jq -e '.schemaVersion == 1 and .id and .entryPoints.barWidget' manifest.json >/dev/null
           test -f "$(jq -r '.entryPoints.barWidget' manifest.json)"

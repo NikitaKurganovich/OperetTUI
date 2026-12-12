@@ -1,22 +1,22 @@
-use crate::error::Result;
-use crate::openvpn3::models::{
-    ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session, SessionAction,
-    SessionStats,
+use crate::domain::{
+    ActionOutcome, ConfigId, ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session,
+    SessionAction, SessionId, SessionStats,
 };
+use crate::error::Result;
 
 /// Commands emitted by [`crate::app::App`] for asynchronous execution by the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendCommand {
     FetchVersion,
     RefreshAll {
-        selected_session_path: Option<String>,
+        selected_session_id: Option<SessionId>,
     },
     StartSession {
-        config_path: String,
+        config_id: ConfigId,
         config_name: String,
     },
     ManageSession {
-        session_path: String,
+        session_id: SessionId,
         config_name: String,
         action: SessionAction,
     },
@@ -24,11 +24,11 @@ pub enum BackendCommand {
         request: ImportConfigRequest,
     },
     RemoveConfig {
-        config_path: String,
+        config_id: ConfigId,
         config_name: String,
     },
     AttachLogs {
-        session_path: Option<String>,
+        session_id: Option<SessionId>,
     },
 }
 
@@ -39,21 +39,21 @@ pub enum BackendEvent {
     SnapshotLoaded {
         configs: Result<Vec<ConfigProfile>>,
         sessions: Result<Vec<Session>>,
-        stats: Option<(String, Result<SessionStats>)>,
+        stats: Option<(SessionId, Result<SessionStats>)>,
     },
     ActionFinished {
         description: String,
-        result: Result<String>,
+        result: Result<ActionOutcome>,
     },
     ConfigImported {
         result: Result<ImportedConfig>,
     },
     LogReceived {
-        session_path: String,
+        session_id: SessionId,
         entry: LogEntry,
     },
     LogStreamEnded {
-        session_path: String,
+        session_id: SessionId,
         reason: Option<String>,
     },
 }

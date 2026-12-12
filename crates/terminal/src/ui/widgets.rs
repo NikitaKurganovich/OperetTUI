@@ -6,10 +6,10 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal, ToastLevel};
-use crate::openvpn3::models::SessionStatusKind;
 use crate::ui::format::{format_bytes, format_count, format_rate};
 use crate::ui::theme;
+use operettui_core::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal, ToastLevel};
+use operettui_core::domain::SessionStatusKind;
 
 const MIN_TERMINAL_WIDTH: u16 = 40;
 const MIN_TERMINAL_HEIGHT: u16 = 10;
@@ -73,12 +73,12 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     render_footer(frame, root[2], app);
 
-    if let Some(modal) = &app.import_modal {
-        render_import_modal(frame, area, modal);
-    } else if let Some(confirm) = &app.confirm {
+    if let Some(modal) = app.import_modal() {
+        render_import_modal(frame, area, modal, app.import_paths());
+    } else if let Some(confirm) = app.confirm() {
         render_confirm_modal(frame, area, confirm);
-    } else if app.show_help {
-        render_help_modal(frame, area);
+    } else if app.show_help() {
+        render_help_modal(frame, area, app);
     }
 }
 
@@ -112,7 +112,7 @@ fn render_too_small(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_collapsed_notice(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let style = if matches!(app.focus, FocusPane::Configs | FocusPane::Logs) {
+    let style = if matches!(app.focus(), FocusPane::Configs | FocusPane::Logs) {
         theme::MODAL_BORDER
     } else {
         theme::MUTED
@@ -137,7 +137,7 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let connected_count = app
-        .sessions
+        .sessions()
         .iter()
         .filter(|s| s.status_kind == SessionStatusKind::Connected)
         .count();
@@ -145,15 +145,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut spans = vec![
         Span::styled(" OperetTUI ", theme::HEADER_APP),
         Span::styled("│ ", theme::MUTED),
-        Span::styled(
-            app.openvpn3_version.as_deref().unwrap_or("openvpn3 ..."),
-            theme::LABEL,
-        ),
+        Span::styled(app.version().unwrap_or("openvpn3 ..."), theme::LABEL),
         Span::styled(" │ ", theme::MUTED),
-        Span::styled(format!("Configs: {}", app.configs.len()), theme::VALUE),
+        Span::styled(format!("Configs: {}", app.configs().len()), theme::VALUE),
         Span::styled(" │ ", theme::MUTED),
         Span::styled(
-            format!("Sessions: {} ({connected_count} up)", app.sessions.len()),
+            format!("Sessions: {} ({connected_count} up)", app.sessions().len()),
             if connected_count > 0 {
                 theme::status_style(SessionStatusKind::Connected)
             } else {
@@ -162,15 +159,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ),
     ];
 
-    if let Some(action) = &app.action_in_flight {
+    if let Some(action) = app.action_in_flight() {
         spans.push(Span::styled(" │ ", theme::MUTED));
-        spans.push(Span::styled(action.clone(), theme::ACCENT));
-    } else if app.refresh_in_flight {
+        spans.push(Span::styled(action.to_string(), theme::ACCENT));
+    } else if app.refresh_in_flight() {
         spans.push(Span::styled(" │ ", theme::MUTED));
         spans.push(Span::styled("[sync]", theme::MUTED));
     }
 
-    if app.last_error.is_some() {
+    if app.last_error().is_some() {
         spans.push(Span::styled(" │ ", theme::MUTED));
         spans.push(Span::styled(
             "[ERR]",
@@ -182,8 +179,8 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let focused = app.focus == FocusPane::Configs;
-    let block = pane_block(format!(" [3] Configs ({}) ", app.configs.len()), focused);
+    let focused = app.focus() == FocusPane::Configs;
+    let block = pane_block(format!(" [3] Configs ({}) ", app.configs().len()), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -191,7 +188,7 @@ fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    if app.configs.is_empty() {
+    if app.configs().is_empty() {
         let empty = Paragraph::new(
             "No configuration profiles found.\nPress 'a' or 'i' to import an .ovpn file, or run:\n  operettui config import <file.ovpn>",
         )
@@ -202,13 +199,13 @@ fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let active_names: HashSet<&str> = app
-        .sessions
+        .sessions()
         .iter()
         .map(|s| s.config_name.as_str())
         .collect();
 
     let items: Vec<ListItem<'_>> = app
-        .configs
+        .configs()
         .iter()
         .map(|cfg| {
             let is_active = active_names.contains(cfg.name.as_str());
@@ -264,8 +261,11 @@ fn render_configs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let focused = app.focus == FocusPane::Sessions;
-    let block = pane_block(format!(" [1] Sessions ({}) ", app.sessions.len()), focused);
+    let focused = app.focus() == FocusPane::Sessions;
+    let block = pane_block(
+        format!(" [1] Sessions ({}) ", app.sessions().len()),
+        focused,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -273,7 +273,7 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    if app.sessions.is_empty() {
+    if app.sessions().is_empty() {
         let empty = Paragraph::new(
             "No active VPN sessions.\nSelect a profile in [3] Configs and press Enter or 's' to connect.",
         )
@@ -284,7 +284,7 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let items: Vec<ListItem<'_>> = app
-        .sessions
+        .sessions()
         .iter()
         .map(|session| {
             let status_style = theme::status_style(session.status_kind);
@@ -324,7 +324,7 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let focused = app.focus == FocusPane::Stats;
+    let focused = app.focus() == FocusPane::Stats;
     let block = pane_block(" [2] Details & Stats ".to_string(), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -488,7 +488,7 @@ fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
         lines.push(kv_line(
             "Path",
-            Span::styled(cfg.path.clone(), theme::MUTED),
+            Span::styled(cfg.id.to_string(), theme::MUTED),
         ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -506,12 +506,11 @@ fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let focused = app.focus == FocusPane::Logs;
-    let mode = if app.log_follow { "FOLLOW" } else { "PAUSED" };
+    let focused = app.focus() == FocusPane::Logs;
+    let mode = if app.log_follow() { "FOLLOW" } else { "PAUSED" };
     let session_label = app
-        .active_log_session
-        .as_deref()
-        .and_then(|path| app.sessions.iter().find(|s| s.path == path))
+        .active_log_session()
+        .and_then(|id| app.sessions().iter().find(|s| &s.id == id))
         .map(|s| format!(" ({})", s.config_name))
         .unwrap_or_default();
 
@@ -523,7 +522,7 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    if app.active_log_session.is_none() {
+    if app.active_log_session().is_none() {
         let empty = Paragraph::new("No active session attached for live logs.")
             .style(theme::MUTED)
             .wrap(Wrap { trim: false });
@@ -531,7 +530,7 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    if app.logs.is_empty() {
+    if app.logs().is_empty() {
         let empty = Paragraph::new("Waiting for log events from `openvpn3 log`...")
             .style(theme::MUTED)
             .wrap(Wrap { trim: false });
@@ -539,19 +538,19 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let total = app.logs.len();
+    let total = app.logs().len();
     let height = usize::from(inner.height);
     let max_scroll = total.saturating_sub(height);
-    let scroll = if app.log_follow {
+    let scroll = if app.log_follow() {
         0
     } else {
-        app.log_scroll.min(max_scroll)
+        app.log_scroll().min(max_scroll)
     };
     let end = total.saturating_sub(scroll);
     let start = end.saturating_sub(height);
 
     let visible_lines: Vec<Line<'_>> = app
-        .logs
+        .logs()
         .range(start..end)
         .map(|entry| {
             Line::from(Span::styled(
@@ -565,7 +564,7 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    if let Some(toast) = &app.toast {
+    if let Some(toast) = app.toast() {
         let prefix = match toast.level {
             ToastLevel::Info => "[INFO] ",
             ToastLevel::Success => "[OK] ",
@@ -579,25 +578,63 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
-    let hints = match app.focus {
+    let caps = app.capabilities();
+    let mut parts: Vec<&str> = vec!["Tab/1-4:pane"];
+    match app.focus() {
         FocusPane::Configs => {
-            " Tab/1-4:pane │ j/k:move │ Enter/s:start │ a:import │ x:remove │ r:refresh │ ?:help │ q:quit"
+            parts.push("j/k:move");
+            parts.push("Enter/s:start");
+            if caps.import_config {
+                parts.push("a:import");
+            }
+            if caps.remove_config {
+                parts.push("x:remove");
+            }
         }
         FocusPane::Sessions => {
-            " Tab/1-4:pane │ j/k:move │ p:pause/resume │ R:restart │ d:disconnect │ r:refresh │ ?:help │ q:quit"
+            parts.push("j/k:move");
+            if caps.pause_resume {
+                parts.push("p:pause/resume");
+            }
+            if caps.restart {
+                parts.push("R:restart");
+            }
+            parts.push("d:disconnect");
         }
         FocusPane::Stats => {
-            " Tab/1-4:pane │ p:pause/resume │ R:restart │ d:disconnect │ r:refresh │ ?:help │ q:quit"
+            if caps.pause_resume {
+                parts.push("p:pause/resume");
+            }
+            if caps.restart {
+                parts.push("R:restart");
+            }
+            parts.push("d:disconnect");
         }
         FocusPane::Logs => {
-            " Tab/1-4:pane │ j/k/PgUp/PgDn:scroll │ f:follow │ c:clear │ p:pause │ ?:help │ q:quit"
+            parts.push("j/k/PgUp/PgDn:scroll");
+            if caps.live_logs {
+                parts.push("f:follow");
+                parts.push("c:clear");
+            }
+            if caps.pause_resume {
+                parts.push("p:pause");
+            }
         }
-    };
+    }
+    parts.push("r:refresh");
+    parts.push("?:help");
+    parts.push("q:quit");
+    let hints = format!(" {} ", parts.join(" │ "));
 
     frame.render_widget(Paragraph::new(Span::styled(hints, theme::MUTED)), area);
 }
 
-fn render_import_modal(frame: &mut Frame<'_>, area: Rect, modal: &ImportModal) {
+fn render_import_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    modal: &ImportModal,
+    paths: &dyn operettui_core::ports::ImportPathPort,
+) {
     let popup = centered_rect(70, 15, area);
     frame.render_widget(Clear, popup);
 
@@ -616,7 +653,7 @@ fn render_import_modal(frame: &mut Frame<'_>, area: Rect, modal: &ImportModal) {
     }
 
     let name_placeholder = modal
-        .default_name_placeholder()
+        .default_name_placeholder(paths)
         .map_or_else(|| "(optional)".to_string(), |s| format!("(default: {s})"));
 
     let persistent_label = if modal.persistent {
@@ -767,7 +804,7 @@ fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, confirm: &ConfirmActi
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let popup = centered_rect(64, 20, area);
     frame.render_widget(Clear, popup);
 
@@ -785,7 +822,8 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
-    let rows = vec![
+    let caps = app.capabilities();
+    let mut rows = vec![
         help_line("Tab / Shift+Tab / h / l", "Cycle active pane"),
         help_line(
             "1 / 2 / 3 / 4",
@@ -800,34 +838,44 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect) {
             "Enter / s  (in Configs)",
             "Start selected config in background",
         ),
-        help_line(
+    ];
+    if caps.import_config {
+        rows.push(help_line(
             "a / i      (in Configs)",
             "Import .ovpn configuration profile",
-        ),
-        help_line(
+        ));
+    }
+    if caps.remove_config {
+        rows.push(help_line(
             "x / Del    (in Configs)",
             "Remove selected profile (confirmation)",
-        ),
-        help_line(
+        ));
+    }
+    if caps.pause_resume {
+        rows.push(help_line(
             "p          (with Session)",
             "Pause connected session or resume paused",
-        ),
-        help_line(
+        ));
+    }
+    if caps.restart {
+        rows.push(help_line(
             "R          (with Session)",
             "Restart active session (confirmation)",
-        ),
-        help_line(
-            "d          (with Session)",
-            "Disconnect active session (confirmation)",
-        ),
-        help_line(
+        ));
+    }
+    rows.push(help_line(
+        "d          (with Session)",
+        "Disconnect active session (confirmation)",
+    ));
+    if caps.live_logs {
+        rows.push(help_line(
             "f / c      (in Logs)",
             "Toggle auto-follow / clear log buffer",
-        ),
-        help_line("r", "Refresh configs, sessions, and stats now"),
-        help_line("? / Esc", "Toggle or close this help dialog"),
-        help_line("q / Ctrl+c", "Quit OperetTUI"),
-    ];
+        ));
+    }
+    rows.push(help_line("r", "Refresh configs, sessions, and stats now"));
+    rows.push(help_line("? / Esc", "Toggle or close this help dialog"));
+    rows.push(help_line("q / Ctrl+c", "Quit OperetTUI"));
 
     frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
 }

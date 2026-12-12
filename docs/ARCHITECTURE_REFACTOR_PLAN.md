@@ -1,6 +1,6 @@
 # Architecture Refactor Plan
 
-**Status:** planning only; no implementation is included in this change.
+**Status:** Phases 1–4 and the applicable Phase 6 cleanup are implemented. Phase 5 (TOML navigation and hot reload) is intentionally deferred; fixed keybindings remain active.
 
 **Date:** 2026-12-10
 

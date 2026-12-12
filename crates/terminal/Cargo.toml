@@ -1,0 +1,19 @@
+[package]
+name = "operettui-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal runner and Ratatui UI for OperetTUI"
+
+[dependencies]
+crossterm.workspace = true
+futures.workspace = true
+operettui-core = { path = "../core" }
+ratatui.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

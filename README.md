@@ -143,59 +143,71 @@ Pass `--system` if you prefer `/usr/local/bin` over `~/.local/bin`, or invoke th
 
 ## Architecture
 
+OperetTUI is a Cargo workspace with one final `operettui` binary. The root
+package is only the composition root: it parses CLI arguments, selects the
+Linux backend, and dispatches either headless commands or the terminal runner.
+
 ```text
 .
-├── build.rs                        # Embeds git commit SHA & dirty status into --version
-├── install.sh                      # Remote & local installer/upgrader (--upgrade, --check, --system)
-├── manifest.json                   # Omarchy Shell plugin manifest (bar-widget)
-├── docs/
-│   └── PLAN.md                     # Cross-platform (macOS/Windows) & Omarchy roadmap
-├── tests/
-│   ├── cli_integration.rs          # Backend, headless CLI, update --check, and TUI render tests
-│   └── install_scripts.sh          # End-to-end installer, upgrade, and check script tests
-├── extensions/omarchy-shell/
-│   ├── Panel.qml                   # BarIconButton + KeyboardPanel popup UI
-│   ├── Service.qml                 # Async Process polling & action runner
-│   ├── Model.js                    # JSON parsing, bounds clamping, markup neutralization
-│   ├── VpnIcon.qml                 # Theme-colored shield indicator
-│   ├── PlainText.qml               # Text.PlainText wrapper
-│   ├── i18n/en.json                # Omarchy Commons.Translations catalog
-│   ├── install.sh                  # Local binary + plugin installer/upgrader
-│   └── tests/model.test.mjs        # Node unit & XSS regression tests
-└── src/
-    ├── main.rs                     # CLI parsing, headless dispatch, and TUI bootstrap
-    ├── lib.rs                      # Public crate exports
-    ├── cli.rs                      # clap CLI flags, subcommands, and validation
-    ├── headless.rs                 # Headless status aggregation & target resolution
-    ├── update.rs                   # Remote git ls-remote update check and self-upgrade runner
-    ├── error.rs                    # Shared Error / Result types
-    ├── openvpn3/
-    │   ├── mod.rs                  # Async OpenVpn3Backend trait, capabilities & LogStream
-    │   ├── models.rs               # Domain structs & JSON output models
-    │   ├── parser.rs               # JSON and text parsers for openvpn3 CLI output
-    │   └── cli_backend.rs          # CliBackend wrapping tokio::process::Command
-    ├── app/
-    │   ├── mod.rs                  # Pure App state, ImportModal, key handling, throughput math
-    │   ├── action.rs               # BackendCommand / BackendEvent messages
-    │   └── runner.rs               # Tokio + Crossterm event loop and log stream management
-    └── ui/
-        ├── mod.rs
-        ├── theme.rs                # Terminal-adaptive ANSI color palette
-        ├── format.rs               # Byte, throughput rate, and counter formatters
-        └── widgets.rs              # Ratatui pane layout, modals, and rendering
+├── Cargo.toml                      # Root binary package + shared workspace deps/lints
+├── crates/
+│   ├── core/                       # Platform-neutral application core
+│   │   └── src/
+│   │       ├── app/                # Encapsulated App state + backend commands/events
+│   │       ├── backend.rs          # VpnBackend port + neutral boxed LogStream
+│   │       ├── domain.rs           # Domain models + ConfigId / SessionId newtypes
+│   │       ├── error.rs            # Neutral backend/application error categories
+│   │       ├── input.rs            # Core key events, key codes, and modifiers
+│   │       └── ports.rs            # Import-path filesystem port
+│   ├── platform-linux/             # OpenVPN 3 Linux adapter
+│   │   └── src/
+│   │       ├── cli_backend.rs      # Tokio process backend + owned CliLogStream
+│   │       ├── dto.rs              # Raw OpenVPN JSON DTOs -> domain mappings
+│   │       ├── error.rs            # Process errors -> core error mappings
+│   │       └── parser.rs           # OpenVPN JSON/text parsing
+│   ├── terminal/                   # Interactive terminal adapter
+│   │   └── src/
+│   │       ├── input.rs            # Crossterm -> core input mapping
+│   │       ├── paths.rs            # Real ImportPathPort filesystem implementation
+│   │       ├── runner.rs           # Tokio event loop + backend dispatch
+│   │       └── ui/                 # Ratatui rendering, themes, and formatters
+│   └── cli/                        # Headless/update adapter
+│       ├── build.rs                # Embeds git SHA & dirty state into --version
+│       └── src/
+│           ├── cli.rs              # Clap options and subcommands
+│           ├── headless.rs         # Status aggregation + target resolution
+│           ├── output.rs           # Stable public JSON/text DTOs and mappings
+│           └── update.rs           # Git update checks and self-upgrades
+├── src/main.rs                     # Composition root; produces the only binary
+├── tests/                          # Unix CLI integration + installer suites
+└── extensions/omarchy-shell/       # Omarchy bar widget + Node model tests
 ```
 
-The `OpenVpn3Backend` trait + `BackendCapabilities` model isolate platform specifics so upcoming **OpenVPN Connect v3** and **OpenVPN Community (`--management`)** backends for macOS and Windows plug cleanly into both the TUI and headless CLI.
+Dependency direction is enforced by crate boundaries: `core` depends on no
+other workspace crate; Linux, terminal, and CLI adapters depend on `core`; the
+root depends on all adapters. Terminal code never selects a concrete backend,
+and no OpenVPN CLI flags, D-Bus types, Serde/JSON DTOs, Tokio channels,
+Crossterm, Ratatui, or direct filesystem discovery leak into core.
+
+Backend capabilities reach `App` at startup and gate unsupported interactive
+actions, footer hints, help entries, stats, and log attachment. Public headless
+JSON remains stable (`path` and uppercase stats fields), while core uses opaque
+typed IDs and neutral domain models. Configurable TOML navigation/hot reload is
+a separate future milestone; current keybindings remain the fixed set above.
 
 ## Development Checks
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 node --test extensions/omarchy-shell/tests/model.test.mjs
 bash -n install.sh extensions/omarchy-shell/install.sh && bash tests/install_scripts.sh
 ```
+
+CI runs formatting, Clippy, Rust tests, and extension tests on Linux, macOS,
+and Windows. Unix-only CLI integration tests are gated with `cfg(unix)`;
+installer suites run on Linux.
 
 ## License
 

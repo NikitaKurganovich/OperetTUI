@@ -89,6 +89,35 @@ Add global Hyprland shortcut support for the Omarchy Shell extension (`io.github
 
 ---
 
+## Architecture Refactor: Workspace Isolation (Completed Except Navigation)
+
+The application now builds as a Cargo workspace while retaining the single root
+`operettui` binary:
+
+- `operettui-core`: neutral domain models, typed config/session IDs, `VpnBackend`,
+  boxed log streams, platform-neutral input, encapsulated `App` state, backend
+  capability gating, and an import-filesystem port.
+- `operettui-platform-linux`: OpenVPN 3 process execution, parsing, raw JSON DTOs,
+  CLI flag mapping, and Linux process-to-core error conversion.
+- `operettui-terminal`: Crossterm input mapping, Ratatui rendering, the Tokio
+  runner, and the real import-filesystem implementation.
+- `operettui-cli`: Clap arguments, headless presentation, stable public JSON DTOs,
+  and Git/update operations.
+
+The old root compatibility re-exports have been removed. Core has no Serde/JSON,
+Tokio, Crossterm, Ratatui, OpenVPN CLI/D-Bus, or direct filesystem-discovery
+dependency. Linux, macOS, and Windows checks run in CI; Unix-specific integration
+tests are gated appropriately.
+
+**Deferred:** versioned TOML keybindings, generated navigation help from a binding
+registry, and `notify` hot reload (Phase 5 of `ARCHITECTURE_REFACTOR_PLAN.md`).
+The current fixed keybindings remain unchanged.
+
+Actual OpenVPN Connect and OpenVPN Community backends remain future work; no empty
+macOS/Windows placeholder crates were added.
+
+---
+
 ## Phase B: Cross-Platform Core, macOS & Windows Backends (Next)
 
 ### Milestone B1 — Cross-Platform Compilation & 3-OS CI Matrix

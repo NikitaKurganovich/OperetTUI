@@ -2,8 +2,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use operettui::cli::Cli;
-use operettui::openvpn3::cli_backend::CliBackend;
+use operettui_cli::cli::Cli;
+use operettui_platform_linux::cli_backend::CliBackend;
+use operettui_terminal::runner::{RunnerOptions, run};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -12,7 +13,7 @@ async fn main() -> ExitCode {
 
     if let Some(command) = cli.command.take() {
         let json = command.wants_json();
-        return match operettui::headless::execute_subcommand(backend.as_ref(), command).await {
+        return match operettui_cli::headless::execute_subcommand(backend.as_ref(), command).await {
             Ok(output) => {
                 println!("{output}");
                 ExitCode::SUCCESS
@@ -32,7 +33,11 @@ async fn main() -> ExitCode {
         };
     }
 
-    match operettui::app::runner::run(cli, backend).await {
+    let options = RunnerOptions {
+        refresh_interval: cli.refresh_interval(),
+        log_level: cli.log_level,
+    };
+    match run(options, backend).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("operettui error: {err}");

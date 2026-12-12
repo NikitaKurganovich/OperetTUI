@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::error::{Error, Result};
-use crate::openvpn3::models::CommandOutcome;
+use crate::output::CommandOutcome;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CURRENT_GIT_SHA: &str = env!("OPERETTUI_GIT_SHA");
@@ -560,7 +560,7 @@ fn format_check_text(check: &UpdateCheck) -> String {
 }
 
 fn serialize_json<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|err| Error::Parse {
+    serde_json::to_string(value).map_err(|err| Error::OutputSerialization {
         context: "JSON output".to_string(),
         message: err.to_string(),
     })

@@ -1,7 +1,7 @@
 use ratatui::style::{Color, Modifier, Style};
 
-use crate::app::ToastLevel;
-use crate::openvpn3::models::{LogLevel, SessionStatusKind};
+use operettui_core::app::ToastLevel;
+use operettui_core::domain::{LogLevel, SessionStatusKind};
 
 pub const BORDER_FOCUSED: Style = Style::new().fg(Color::Cyan);
 pub const BORDER_UNFOCUSED: Style = Style::new().fg(Color::DarkGray);
