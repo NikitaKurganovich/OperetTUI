@@ -116,6 +116,12 @@ The current fixed keybindings remain unchanged.
 Actual OpenVPN Connect and OpenVPN Community backends remain future work; no empty
 macOS/Windows placeholder crates were added.
 
+See [CLI-First Multi-Version Architecture Plan](CLI_FIRST_ARCHITECTURE_PLAN.md)
+for the updated architectural blueprint that centers the project around a
+multi-version `operettui` CLI with persistent target/binary selection, keeps
+the Omarchy Shell plugin strictly on top of that CLI, and decouples the TUI
+from `crates/core`.
+
 ---
 
 ## Phase B: Cross-Platform Core, macOS & Windows Backends (Next)

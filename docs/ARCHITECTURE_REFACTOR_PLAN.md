@@ -2,6 +2,8 @@
 
 **Status:** Phases 1–4 and the applicable Phase 6 cleanup are implemented. Phase 5 (TOML navigation and hot reload) is intentionally deferred; fixed keybindings remain active.
 
+**Next architectural step:** See [CLI-First Multi-Version Architecture Plan](CLI_FIRST_ARCHITECTURE_PLAN.md) for the follow-on plan to move TUI state (`app/`, `input.rs`, `ports.rs`) out of `crates/core`, organize backend adapters by OpenVPN implementation (`backend-openvpn3`, `backend-openvpn2`), add persistent backend/binary pointer configuration and multi-version CLI support, and layer both Omarchy Shell and the TUI cleanly on top.
+
 **Date:** 2026-12-10
 
 ## 1. Purpose and confirmed decisions
