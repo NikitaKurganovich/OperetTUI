@@ -9,6 +9,7 @@ description = "Linux OpenVPN 3 CLI adapter for OperetTUI"
 
 [dependencies]
 async-trait.workspace = true
+clap.workspace = true
 futures.workspace = true
 operettui-core = { path = "../core" }
 serde.workspace = true

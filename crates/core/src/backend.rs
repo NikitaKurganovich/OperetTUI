@@ -21,6 +21,17 @@ pub type LogStream = Pin<Box<dyn Stream<Item = LogEntry> + Send + 'static>>;
 pub trait VpnBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Returns whether `target` is an opaque configuration ID this backend can use directly.
+    fn recognizes_config_id(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// Returns whether `target` is an opaque session ID this backend can use directly.
+    fn recognizes_session_id(&self, _target: &str) -> bool {
+        false
+    }
+
     async fn version(&self) -> Result<String>;
     async fn list_configs(&self) -> Result<Vec<ConfigProfile>>;
     async fn list_sessions(&self) -> Result<Vec<Session>>;

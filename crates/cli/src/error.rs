@@ -31,7 +31,7 @@ pub enum Error {
     TargetNotFound { kind: String, target: String },
 
     /// A configuration or session target matched multiple items.
-    #[error("ambiguous {kind} `{target}` matched {matches} items; pass the full D-Bus path")]
+    #[error("ambiguous {kind} `{target}` matched {matches} items; pass the full ID")]
     AmbiguousTarget {
         kind: String,
         target: String,
@@ -74,7 +74,7 @@ mod tests {
                 matches: 2,
             }
             .to_string(),
-            "ambiguous config `Office` matched 2 items; pass the full D-Bus path"
+            "ambiguous config `Office` matched 2 items; pass the full ID"
         );
     }
 }

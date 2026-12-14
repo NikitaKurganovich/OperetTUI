@@ -1,27 +1,19 @@
 //! Core ports for host filesystem operations used by application logic.
 //!
-//! Import-modal path expansion/completion/validation goes through this port
-//! so core never touches the filesystem or process environment directly.
-//! The terminal adapter provides the real implementation; tests use fakes.
+//! Import-modal path resolution/completion/validation goes through this port
+//! so core never touches the filesystem, process environment, or native path
+//! syntax directly. The terminal adapter provides the real implementation.
 
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-
-/// One directory entry returned by [`ImportPathPort::list_dir`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PortDirEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub extension: Option<String>,
-}
 
 /// Filesystem operations required by the import flow.
 pub trait ImportPathPort: Send + Sync + Debug {
     /// Returns the user's home directory, if discoverable.
     fn home_dir(&self) -> Option<PathBuf>;
 
-    /// Expands a leading `~` / `~/...` component using [`Self::home_dir`].
-    fn expand_tilde(&self, path: &Path) -> PathBuf {
+    /// Resolves user input such as a leading `~` using host path rules.
+    fn resolve_path(&self, path: &Path) -> PathBuf {
         if let Ok(rest) = path.strip_prefix("~")
             && let Some(home) = self.home_dir().filter(|h| !h.as_os_str().is_empty())
         {
@@ -33,11 +25,14 @@ pub trait ImportPathPort: Send + Sync + Debug {
         path.to_path_buf()
     }
 
-    /// Lists a directory's entries (names only; filtering is core logic).
+    /// Completes native path input into full display paths.
+    ///
+    /// Returned candidates are sorted and filtered by the application. The
+    /// implementation owns separator, drive, UNC, and home-directory rules.
     ///
     /// # Errors
     /// Returns a display-ready message when the directory cannot be read.
-    fn list_dir(&self, dir: &Path) -> Result<Vec<PortDirEntry>, String>;
+    fn complete_path(&self, input: &str) -> Result<Vec<String>, String>;
 
     /// Returns true when `path` is an existing directory.
     fn path_is_dir(&self, path: &Path) -> bool;
@@ -49,7 +44,7 @@ pub trait ImportPathPort: Send + Sync + Debug {
     fn validate_import_file(&self, path: &Path) -> Result<(), String>;
 }
 
-/// No-op port used by `App::new()`: no home, no listings, nothing validates.
+/// No-op port used by `App::new()`: no home, no completions, nothing validates.
 ///
 /// Production wiring uses the terminal adapter's real implementation via
 /// `App::with_import_paths`.
@@ -61,7 +56,7 @@ impl ImportPathPort for NullImportPaths {
         None
     }
 
-    fn list_dir(&self, _dir: &Path) -> Result<Vec<PortDirEntry>, String> {
+    fn complete_path(&self, _input: &str) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
 

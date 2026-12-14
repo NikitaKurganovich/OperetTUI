@@ -10,6 +10,10 @@ pub enum Error {
     #[error("{message}")]
     BackendUnavailable { message: String },
 
+    /// The selected backend does not support the requested operation.
+    #[error("operation `{operation}` is not supported by this backend")]
+    UnsupportedOperation { operation: String },
+
     /// The backend failed to complete an operation.
     #[error("{message}")]
     BackendFailure { message: String },

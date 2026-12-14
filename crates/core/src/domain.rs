@@ -97,39 +97,6 @@ pub enum SessionStatusKind {
 }
 
 impl SessionStatusKind {
-    /// Classifies a backend session status line into a normalized status kind.
-    #[must_use]
-    pub fn from_status_text(status: &str) -> Self {
-        let lower = status.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            return Self::Unknown;
-        }
-        // Check "disconnected" before "connected" since it contains the substring.
-        if lower.contains("disconnect") {
-            Self::Disconnected
-        } else if lower.contains("pause") || lower.contains("suspend") {
-            Self::Paused
-        } else if lower.contains("auth")
-            || lower.contains("credential")
-            || lower.contains("webauth")
-        {
-            Self::AuthRequired
-        } else if lower.contains("error") || lower.contains("fail") || lower.contains("abort") {
-            Self::Error
-        } else if lower.contains("connecting")
-            || lower.contains("reconnect")
-            || lower.contains("initializ")
-            || lower.contains("wait")
-            || lower.contains("starting")
-        {
-            Self::Connecting
-        } else if lower.contains("connected") {
-            Self::Connected
-        } else {
-            Self::Unknown
-        }
-    }
-
     /// Short human-readable badge text.
     #[must_use]
     pub const fn label(self) -> &'static str {

@@ -199,6 +199,14 @@ impl VpnBackend for CliBackend {
         }
     }
 
+    fn recognizes_config_id(&self, target: &str) -> bool {
+        target.starts_with("/net/openvpn/v3/configuration/")
+    }
+
+    fn recognizes_session_id(&self, target: &str) -> bool {
+        target.starts_with("/net/openvpn/v3/sessions/")
+    }
+
     async fn version(&self) -> Result<String> {
         let stdout = self.run_command(&["version"], self.query_timeout).await?;
         Ok(parse_version_output(&stdout))

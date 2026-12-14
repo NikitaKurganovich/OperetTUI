@@ -976,6 +976,7 @@ name = "operettui-platform-linux"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "clap",
  "futures",
  "operettui-core",
  "serde",

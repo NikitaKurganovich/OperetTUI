@@ -195,8 +195,9 @@ JSON retains its established field names (`path` and uppercase stats keys),
 while core uses opaque typed IDs and neutral domain models. Only documented
 session-stat metrics are emitted; unknown backend-specific fields are no longer
 round-tripped (the bundled extension consumes only documented metrics).
-Headless target resolution lists backend items and compares their opaque IDs
-rather than special-casing OpenVPN D-Bus prefixes.
+Headless target resolution compares opaque IDs verbatim before trying aliases.
+Backends can recognize their own explicit IDs to bypass listing, keeping D-Bus
+syntax inside the Linux adapter and allowing direct actions when listing fails.
 
 Configurable TOML navigation/hot reload is a separate future milestone; current
 keybindings remain the fixed set above.

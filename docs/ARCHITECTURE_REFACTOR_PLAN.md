@@ -160,7 +160,7 @@ Use these IDs in:
 - `BackendCommand` and `BackendEvent`.
 - Selection and statistics maps in `App`.
 
-The Linux adapter may represent an ID as a D-Bus path internally. Core must treat it only as an opaque backend-issued identifier. Headless target resolution must list and compare domain IDs rather than recognize `/net/openvpn/v3/...` prefixes.
+The Linux adapter may represent an ID as a D-Bus path internally. Core must treat it only as an opaque backend-issued identifier. Headless target resolution compares domain IDs verbatim and resolves aliases through listings. A backend may recognize its own explicit IDs to bypass listing; `/net/openvpn/v3/...` prefix recognition belongs only in the Linux adapter.
 
 ### 5.2 `VpnBackend`
 

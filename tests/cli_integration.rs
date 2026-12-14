@@ -361,6 +361,87 @@ exit 42
     }
 }
 
+#[tokio::test]
+async fn explicit_linux_ids_do_not_require_successful_listing() {
+    let dir = TempDir::new("explicit_ids");
+    let inv_log = dir.path().join("invocations.log");
+    let script = write_executable_script(
+        dir.path(),
+        "fake_openvpn3",
+        &format!(
+            r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{inv_log}"
+case "${{1:-}}" in
+  configs-list|sessions-list)
+    echo "listing unavailable" >&2
+    exit 17
+    ;;
+  session-start)
+    printf 'Started\n'
+    ;;
+  session-manage)
+    printf 'Disconnected\n'
+    ;;
+esac
+"#,
+            inv_log = inv_log.display()
+        ),
+    );
+    let backend = CliBackend::new(script);
+
+    let disconnected = execute_subcommand(
+        &backend,
+        Commands::Disconnect {
+            target: "/net/openvpn/v3/sessions/explicit".to_string(),
+            json: true,
+        },
+    )
+    .await
+    .expect("explicit disconnect succeeds");
+    let outcome: CommandOutcome = serde_json::from_str(&disconnected).expect("valid JSON");
+    assert_eq!(outcome.target, "/net/openvpn/v3/sessions/explicit");
+
+    let connected = execute_subcommand(
+        &backend,
+        Commands::Connect {
+            target: "/net/openvpn/v3/configuration/explicit".to_string(),
+            json: true,
+        },
+    )
+    .await
+    .expect("explicit connect succeeds");
+    let outcome: CommandOutcome = serde_json::from_str(&connected).expect("valid JSON");
+    assert_eq!(outcome.target, "/net/openvpn/v3/configuration/explicit");
+
+    let invocations = fs::read_to_string(inv_log).expect("read invocation log");
+    assert!(!invocations.contains("sessions-list"));
+    assert!(!invocations.contains("configs-list"));
+    assert!(invocations.contains("session-manage"));
+    assert!(invocations.contains("session-start"));
+}
+
+#[test]
+fn ui_explains_when_live_logs_are_unsupported() {
+    let mut app = App::new();
+    app.set_capabilities(operettui_core::domain::BackendCapabilities {
+        live_logs: false,
+        ..operettui_core::domain::BackendCapabilities::permissive()
+    });
+    app.set_focus(FocusPane::Logs);
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|frame| operettui_terminal::ui::render(frame, &app))
+        .expect("draw unsupported logs");
+    let text = buffer_text(&terminal)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("Live logs are not supported by this"));
+    assert!(text.contains("backend."));
+}
+
 #[test]
 fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
     let backend = TestBackend::new(100, 32);

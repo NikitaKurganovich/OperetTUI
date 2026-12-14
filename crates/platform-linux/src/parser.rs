@@ -8,6 +8,36 @@ use operettui_core::domain::{
 use crate::dto::{RawConfigEntry, RawSessionStats};
 use operettui_core::error::{Error, Result};
 
+/// Classifies `OpenVPN` 3 status text into a normalized domain status.
+#[must_use]
+pub fn classify_status_text(status: &str) -> SessionStatusKind {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return SessionStatusKind::Unknown;
+    }
+    // Check "disconnected" before "connected" since it contains the substring.
+    if lower.contains("disconnect") {
+        SessionStatusKind::Disconnected
+    } else if lower.contains("pause") || lower.contains("suspend") {
+        SessionStatusKind::Paused
+    } else if lower.contains("auth") || lower.contains("credential") || lower.contains("webauth") {
+        SessionStatusKind::AuthRequired
+    } else if lower.contains("error") || lower.contains("fail") || lower.contains("abort") {
+        SessionStatusKind::Error
+    } else if lower.contains("connecting")
+        || lower.contains("reconnect")
+        || lower.contains("initializ")
+        || lower.contains("wait")
+        || lower.contains("starting")
+    {
+        SessionStatusKind::Connecting
+    } else if lower.contains("connected") {
+        SessionStatusKind::Connected
+    } else {
+        SessionStatusKind::Unknown
+    }
+}
+
 fn normalize_optional_timestamp_str(value: Option<String>) -> Option<String> {
     value.and_then(|s| {
         let trimmed = s.trim();
@@ -103,7 +133,7 @@ impl RawSessionBlock {
     fn into_session(self) -> Option<Session> {
         let path = self.path?;
         let status = self.status.unwrap_or_else(|| "Unknown".to_string());
-        let status_kind = SessionStatusKind::from_status_text(&status);
+        let status_kind = classify_status_text(&status);
         let config_name = self.config_name.unwrap_or_else(|| {
             path.rsplit('/')
                 .next()

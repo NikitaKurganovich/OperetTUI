@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(test, unix))]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -201,7 +203,7 @@ impl ImportModal {
         {
             return None;
         }
-        let expanded = paths.expand_tilde(Path::new(trimmed));
+        let expanded = paths.resolve_path(Path::new(trimmed));
         if paths.path_is_dir(&expanded) {
             return None;
         }
@@ -213,83 +215,16 @@ impl ImportModal {
             .map(str::to_string)
     }
 
-    /// Completes `file_path` against directories and `.ovpn` / `.conf` files on disk.
+    /// Completes `file_path` through the host's native path port.
     pub fn complete_file_path(&mut self, paths: &dyn ImportPathPort) {
         let raw = self.file_path.trim().to_string();
-        if raw == "~" {
-            self.file_path = "~/".to_string();
-            self.completion_hint = None;
-            self.validation_error = None;
-            return;
-        }
-
-        let (search_dir, file_prefix, display_dir_prefix) =
-            if let Some(after_tilde) = raw.strip_prefix("~/") {
-                let Some(home_dir) = paths.home_dir().filter(|h| !h.as_os_str().is_empty()) else {
-                    self.completion_hint = Some("HOME is not set".to_string());
-                    return;
-                };
-                if after_tilde.is_empty() {
-                    (home_dir, String::new(), "~/".to_string())
-                } else if after_tilde.ends_with('/') {
-                    (
-                        home_dir.join(after_tilde),
-                        String::new(),
-                        format!("~/{after_tilde}"),
-                    )
-                } else if let Some((dir_part, name_part)) = after_tilde.rsplit_once('/') {
-                    (
-                        home_dir.join(dir_part),
-                        name_part.to_string(),
-                        format!("~/{dir_part}/"),
-                    )
-                } else {
-                    (home_dir, after_tilde.to_string(), "~/".to_string())
-                }
-            } else if raw.is_empty() {
-                (PathBuf::from("."), String::new(), String::new())
-            } else if raw.ends_with('/') {
-                (PathBuf::from(&raw), String::new(), raw)
-            } else if let Some((dir_part, name_part)) = raw.rsplit_once('/') {
-                if dir_part.is_empty() {
-                    (PathBuf::from("/"), name_part.to_string(), "/".to_string())
-                } else {
-                    (
-                        PathBuf::from(dir_part),
-                        name_part.to_string(),
-                        format!("{dir_part}/"),
-                    )
-                }
-            } else {
-                (PathBuf::from("."), raw, String::new())
-            };
-
-        let entries = match paths.list_dir(&search_dir) {
-            Ok(entries) => entries,
+        let mut matches = match paths.complete_path(&raw) {
+            Ok(matches) => matches,
             Err(err) => {
-                self.completion_hint = Some(format!("Cannot read {}: {err}", search_dir.display()));
+                self.completion_hint = Some(err);
                 return;
             }
         };
-
-        let mut matches = Vec::new();
-        for entry in &entries {
-            let name_str = &entry.name;
-            if name_str.starts_with('.') && !file_prefix.starts_with('.') {
-                continue;
-            }
-            if !name_str.starts_with(&file_prefix) {
-                continue;
-            }
-            let is_ovpn = entry.extension.as_deref().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("ovpn") || ext.eq_ignore_ascii_case("conf")
-            });
-            if entry.is_dir {
-                matches.push(format!("{name_str}/"));
-            } else if is_ovpn {
-                matches.push(name_str.clone());
-            }
-        }
         matches.sort();
 
         if matches.is_empty() {
@@ -298,14 +233,13 @@ impl ImportModal {
         }
 
         if matches.len() == 1 {
-            self.file_path = format!("{display_dir_prefix}{}", matches[0]);
+            self.file_path = matches.remove(0);
             self.completion_hint = None;
             self.validation_error = None;
             return;
         }
 
-        let lcp = longest_common_prefix(&matches);
-        self.file_path = format!("{display_dir_prefix}{lcp}");
+        self.file_path = longest_common_prefix(&matches);
         let preview: Vec<&str> = matches.iter().take(4).map(String::as_str).collect();
         let extra = if matches.len() > 4 {
             format!(" (+{} more)", matches.len() - 4)
@@ -326,7 +260,7 @@ impl ImportModal {
             return Err("File path is required".to_string());
         }
 
-        let expanded = paths.expand_tilde(Path::new(trimmed_path));
+        let expanded = paths.resolve_path(Path::new(trimmed_path));
         paths.validate_import_file(&expanded)?;
 
         let trimmed_name = self.name.trim();
@@ -359,7 +293,7 @@ impl ImportModal {
         }
 
         Ok(ImportConfigRequest {
-            file_path: PathBuf::from(trimmed_path),
+            file_path: expanded,
             name,
             persistent: self.persistent,
             tags,
@@ -971,6 +905,13 @@ impl App {
                 self.import_modal = Some(modal.clone());
                 Vec::new()
             }
+            KeyCode::Enter if !self.capabilities.import_config => {
+                modal.validation_error =
+                    Some("operation `config-import` is not supported by this backend".to_string());
+                modal.completion_hint = None;
+                self.import_modal = Some(modal.clone());
+                Vec::new()
+            }
             KeyCode::Enter => match modal.validate_and_build(self.import_paths.as_ref()) {
                 Ok(request) => {
                     let label = request
@@ -1279,6 +1220,11 @@ impl App {
         config_id: ConfigId,
         config_name: String,
     ) -> Vec<BackendCommand> {
+        if !self.capabilities.remove_config {
+            self.last_error =
+                Some("operation `config-remove` is not supported by this backend".to_string());
+            return Vec::new();
+        }
         if self.action_in_flight.is_some() {
             return Vec::new();
         }
@@ -1504,32 +1450,59 @@ mod tests {
 
     /// Test fake backed by the real temp filesystem (test-only dependency).
     #[cfg(unix)]
-    #[derive(Debug)]
-    struct TestImportPaths;
+    #[derive(Debug, Default)]
+    struct TestImportPaths {
+        home_dir: Option<PathBuf>,
+    }
 
     #[cfg(unix)]
     impl ImportPathPort for TestImportPaths {
         fn home_dir(&self) -> Option<PathBuf> {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from)
+            self.home_dir.clone().or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(PathBuf::from)
+            })
         }
 
-        fn list_dir(&self, dir: &Path) -> Result<Vec<crate::ports::PortDirEntry>, String> {
-            let read_dir = std::fs::read_dir(dir).map_err(|err| err.to_string())?;
-            let mut entries = Vec::new();
+        fn complete_path(&self, input: &str) -> Result<Vec<String>, String> {
+            let input_path = Path::new(input);
+            let (search_dir, file_prefix) = if input.ends_with('/') {
+                (input_path, "")
+            } else {
+                (
+                    input_path.parent().unwrap_or_else(|| Path::new(".")),
+                    input_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(""),
+                )
+            };
+            let display_prefix = &input[..input.len() - file_prefix.len()];
+            let read_dir = std::fs::read_dir(search_dir).map_err(|err| err.to_string())?;
+            let mut matches = Vec::new();
             for entry in read_dir.flatten() {
                 let path = entry.path();
-                entries.push(crate::ports::PortDirEntry {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    is_dir: path.is_dir(),
-                    extension: path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(str::to_string),
-                });
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !name.starts_with(file_prefix) {
+                    continue;
+                }
+                if path.is_dir() {
+                    matches.push(format!("{display_prefix}{name}/"));
+                } else if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("ovpn") || ext.eq_ignore_ascii_case("conf")
+                    })
+                {
+                    matches.push(format!("{display_prefix}{name}"));
+                }
             }
-            Ok(entries)
+            Ok(matches)
         }
 
         fn path_is_dir(&self, path: &Path) -> bool {
@@ -1579,7 +1552,11 @@ mod tests {
             device: Some("tun0".to_string()),
             connected_to: None,
             status: status.to_string(),
-            status_kind: SessionStatusKind::from_status_text(status),
+            status_kind: if status.contains("paused") {
+                SessionStatusKind::Paused
+            } else {
+                SessionStatusKind::Connected
+            },
         }
     }
 
@@ -1817,7 +1794,7 @@ mod tests {
         std::fs::write(&ovpn_b, "client\n").expect("write ovpn_b");
         std::fs::write(&ignored, "ignore\n").expect("write notes");
 
-        let mut app = App::with_import_paths(Arc::new(TestImportPaths));
+        let mut app = App::with_import_paths(Arc::new(TestImportPaths::default()));
         app.set_focus(FocusPane::Configs);
         app.handle_key(press(KeyCode::Char('a')));
         let mut modal = app.import_modal.as_ref().expect("modal opened").clone();
@@ -1845,11 +1822,13 @@ mod tests {
         let modal = app.import_modal.as_ref().expect("modal open after 2nd tab");
         assert_eq!(modal.file_path, ovpn_a.display().to_string());
         assert_eq!(
-            modal.default_name_placeholder(&TestImportPaths).as_deref(),
+            modal
+                .default_name_placeholder(&TestImportPaths::default())
+                .as_deref(),
             Some("office-us")
         );
         let default_req = modal
-            .validate_and_build(&TestImportPaths)
+            .validate_and_build(&TestImportPaths::default())
             .expect("blank name defaults to file stem");
         assert_eq!(default_req.name.as_deref(), Some("office-us"));
 
@@ -1936,6 +1915,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn import_submits_the_same_resolved_path_it_validates() {
+        let unique = format!(
+            "operettui_resolved_import_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        std::fs::write(temp_dir.join("office.ovpn"), "client\n").expect("write profile");
+        let paths = TestImportPaths {
+            home_dir: Some(temp_dir.clone()),
+        };
+        let modal = ImportModal {
+            file_path: "~/office.ovpn".to_string(),
+            ..ImportModal::default()
+        };
+
+        let request = modal.validate_and_build(&paths).expect("valid request");
+        assert_eq!(request.file_path, temp_dir.join("office.ovpn"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[test]
     fn modal_transitions_are_mutually_exclusive() {
         let mut app = App::new();
@@ -1995,6 +2001,27 @@ mod tests {
         assert!(app.import_modal.is_none());
         assert_eq!(app.handle_key(press(KeyCode::Char('x'))), Vec::new());
         assert!(app.confirm.is_none());
+
+        // Public modal APIs cannot bypass dispatch-time capability checks.
+        app.set_import_modal(Some(ImportModal::default()));
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), Vec::new());
+        assert!(
+            app.import_modal
+                .as_ref()
+                .and_then(|modal| modal.validation_error.as_deref())
+                .is_some_and(|error| error.contains("not supported"))
+        );
+        app.set_confirm(Some(ConfirmAction::RemoveConfig {
+            config_id: ConfigId::new("/cfg/a"),
+            config_name: "Alpha".to_string(),
+            has_active_session: false,
+        }));
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), Vec::new());
+        assert!(
+            app.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not supported"))
+        );
     }
 
     #[test]

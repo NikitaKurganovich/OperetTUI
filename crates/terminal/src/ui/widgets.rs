@@ -145,7 +145,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut spans = vec![
         Span::styled(" OperetTUI ", theme::HEADER_APP),
         Span::styled("│ ", theme::MUTED),
-        Span::styled(app.version().unwrap_or("openvpn3 ..."), theme::LABEL),
+        Span::styled(app.version().unwrap_or("backend ..."), theme::LABEL),
         Span::styled(" │ ", theme::MUTED),
         Span::styled(format!("Configs: {}", app.configs().len()), theme::VALUE),
         Span::styled(" │ ", theme::MUTED),
@@ -522,6 +522,14 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         return;
     }
 
+    if !app.capabilities().live_logs {
+        let empty = Paragraph::new("Live logs are not supported by this backend.")
+            .style(theme::MUTED)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(empty, inner);
+        return;
+    }
+
     if app.active_log_session().is_none() {
         let empty = Paragraph::new("No active session attached for live logs.")
             .style(theme::MUTED)
@@ -531,7 +539,7 @@ fn render_logs_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     if app.logs().is_empty() {
-        let empty = Paragraph::new("Waiting for log events from `openvpn3 log`...")
+        let empty = Paragraph::new("Waiting for log events from the backend...")
             .style(theme::MUTED)
             .wrap(Wrap { trim: false });
         frame.render_widget(empty, inner);
