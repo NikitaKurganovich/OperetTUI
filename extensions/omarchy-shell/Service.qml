@@ -13,6 +13,8 @@ Item {
   property bool installed: true
   property bool probeDone: false
   property bool refreshing: false
+  property bool configsAvailable: false
+  property bool sessionsAvailable: false
   property string version: ""
   property string backend: ""
   property var capabilities: ({
@@ -48,6 +50,7 @@ Item {
   // IPC status() string stays English for script callers.
   readonly property string statusText: {
     if (!installed) return "Missing binary"
+    if (!sessionsAvailable) return "Status unavailable"
     if (sessions.length === 0) return "Disconnected"
     var first = sessions[0]
     return String(first.configName || "VPN") + ": " + String(first.statusKind || "Unknown")
@@ -55,6 +58,7 @@ Item {
 
   property string _configsSig: "[]"
   property string _sessionsSig: "[]"
+  property string _statusBin: ""
   property string _statusOutput: ""
   property string _statusError: ""
   property string _actionOutput: ""
@@ -82,6 +86,9 @@ Item {
   }
 
   onResolvedBinChanged: {
+    _statusBin = ""
+    configsAvailable = false
+    sessionsAvailable = false
     probeDone = false
     probeBinary()
   }
@@ -103,22 +110,29 @@ Item {
       probeBinary()
       return
     }
-    if (statusProcess.running) {
+    if (statusProcess.running || actionProcess.running) {
       if (forceStats) _pendingFullStats = true
       return
     }
     refreshing = true
     _statusOutput = ""
     _statusError = ""
-    var args = [root.resolvedBin, "status", "--json"]
+    _statusBin = root.resolvedBin
+    var args = [_statusBin, "status", "--json"]
     if (!forceStats && !root.panelOpen) args.push("--no-stats")
     statusProcess.command = args
     statusProcess.running = true
     pollWatchdog.restart()
   }
 
+  function currentId(items, id) {
+    return items.some(function(item) { return item.path === id })
+  }
+
   function runAction(args, statusLabel) {
-    if (!installed || actionProcess.running) return
+    if (!installed || busy) return false
+    configsAvailable = false
+    sessionsAvailable = false
     _actionOutput = ""
     _actionError = ""
     actionStatus = statusLabel || ""
@@ -126,35 +140,36 @@ Item {
     actionProcess.command = [root.resolvedBin].concat(args)
     actionProcess.running = true
     actionWatchdog.restart()
+    return true
   }
 
   function connectProfile(configPath, label) {
-    if (!configPath) return
-    runAction(["connect", String(configPath), "--json"], label || "")
+    if (!configsAvailable || !currentId(configs, configPath)) return false
+    return runAction(["connect", String(configPath), "--json"], label || "")
   }
 
   function disconnectSession(sessionPath, label) {
-    if (!sessionPath) return
-    runAction(["disconnect", String(sessionPath), "--json"], label || "")
+    if (!sessionsAvailable || !currentId(sessions, sessionPath)) return false
+    return runAction(["disconnect", String(sessionPath), "--json"], label || "")
   }
 
   function pauseSession(sessionPath, label) {
-    if (!sessionPath) return
-    runAction(["pause", String(sessionPath), "--json"], label || "")
+    if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.pauseResume) return false
+    return runAction(["pause", String(sessionPath), "--json"], label || "")
   }
 
   function resumeSession(sessionPath, label) {
-    if (!sessionPath) return
-    runAction(["resume", String(sessionPath), "--json"], label || "")
+    if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.pauseResume) return false
+    return runAction(["resume", String(sessionPath), "--json"], label || "")
   }
 
   function restartSession(sessionPath, label) {
-    if (!sessionPath) return
-    runAction(["restart", String(sessionPath), "--json"], label || "")
+    if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.restart) return false
+    return runAction(["restart", String(sessionPath), "--json"], label || "")
   }
 
   function importConfig(filePath, name, persistent, label) {
-    if (!installed || actionProcess.running) return false
+    if (!installed || busy || !configsAvailable || !capabilities.importConfig) return false
     var built = Model.buildImportArgs(filePath, name, persistent)
     if (!built.ok) {
       root.lastError = built.error
@@ -162,12 +177,12 @@ Item {
       actionStatusTimer.restart()
       return false
     }
-    runAction(built.args, label || "")
-    return true
+    return runAction(built.args, label || "")
   }
 
   function removeConfig(configTarget, label) {
-    if (!installed || actionProcess.running) return false
+    if (!installed || busy || !configsAvailable || !sessionsAvailable
+        || !capabilities.removeConfig || !currentId(configs, configTarget)) return false
     var built = Model.buildRemoveArgs(configTarget)
     if (!built.ok) {
       root.lastError = built.error
@@ -175,8 +190,7 @@ Item {
       actionStatusTimer.restart()
       return false
     }
-    runAction(built.args, label || "")
-    return true
+    return runAction(built.args, label || "")
   }
 
   function pickConfigFile(title, filterLabel) {
@@ -191,19 +205,22 @@ Item {
 
   function toggleSessionPause(session, pauseLabel, resumeLabel) {
     if (!session) return
-    var target = session.path || session.configName
+    var target = session.path
     if (session.statusKind === "Paused") resumeSession(target, resumeLabel)
     else pauseSession(target, pauseLabel)
   }
 
   function quickToggle(labels) {
-    var action = Model.pickQuickToggleAction({ sessions: root.sessions, configs: root.configs })
+    if (busy) return false
+    var action = Model.pickQuickToggleAction({
+      sessions: sessions, configs: configs, capabilities: capabilities,
+      configsAvailable: configsAvailable, sessionsAvailable: sessionsAvailable
+    })
     if (!action) return false
     var l = labels || {}
-    if (action.kind === "disconnect") disconnectSession(action.target, l.disconnecting || "")
-    else if (action.kind === "resume") resumeSession(action.target, l.resuming || "")
-    else if (action.kind === "connect") connectProfile(action.target, l.connecting || "")
-    return true
+    if (action.kind === "disconnect") return disconnectSession(action.target, l.disconnecting || "")
+    if (action.kind === "resume") return resumeSession(action.target, l.resuming || "")
+    return connectProfile(action.target, l.connecting || "")
   }
 
   function openTui() {
@@ -213,6 +230,8 @@ Item {
   function applyStatus(rawStdout, rawStderr, exitCode) {
     pollWatchdog.stop()
     refreshing = false
+    configsAvailable = false
+    sessionsAvailable = false
 
     if (exitCode !== 0) {
       var errMsg = Model.clampString(rawStderr || rawStdout, 200)
@@ -254,6 +273,8 @@ Item {
       _sessionsSig = sSig
       sessions = data.sessions
     }
+    configsAvailable = data.configsAvailable
+    sessionsAvailable = data.sessionsAvailable
   }
 
   Timer {
@@ -283,8 +304,12 @@ Item {
     interval: 15000
     repeat: false
     onTriggered: {
+      root._statusBin = ""
       if (statusProcess.running) statusProcess.running = false
       root.refreshing = false
+      root.configsAvailable = false
+      root.sessionsAvailable = false
+      root.lastError = "Status command timed out"
     }
   }
 
@@ -307,6 +332,10 @@ Item {
       root.installed = (exitCode === 0)
       if (root.installed) root.refresh(root.panelOpen)
       else {
+        root._configsSig = "[]"
+        root._sessionsSig = "[]"
+        root.configsAvailable = false
+        root.sessionsAvailable = false
         root.configs = []
         root.sessions = []
         root.stats = ({})
@@ -325,7 +354,8 @@ Item {
     onExited: function(exitCode) {
       var stdout = String(statusStdout.text || root._statusOutput || "")
       var stderr = String(statusStderr.text || root._statusError || "")
-      root.applyStatus(stdout, stderr, exitCode)
+      if (root._statusBin === root.resolvedBin) root.applyStatus(stdout, stderr, exitCode)
+      else root.refreshing = false
       if (root._pendingFullStats) {
         root._pendingFullStats = false
         root.refresh(true)

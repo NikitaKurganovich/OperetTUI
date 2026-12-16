@@ -9,9 +9,8 @@ pub enum Error {
     #[error(transparent)]
     Core(#[from] operettui_core::error::Error),
 
-    /// An executable required by a CLI operation could not be found.
-    /// The legacy wording is retained for output compatibility.
-    #[error("openvpn3 binary not found: `{binary}`")]
+    /// An executable required by an update could not be found.
+    #[error("required executable not found: `{binary}`")]
     BinaryNotFound { binary: String },
 
     /// A Git or installer subprocess exited unsuccessfully.
@@ -26,17 +25,9 @@ pub enum Error {
     #[error("command `{command}` timed out after {timeout_secs}s")]
     CommandTimeout { command: String, timeout_secs: u64 },
 
-    /// Requested configuration, session, or update target was not found.
+    /// A remote ref or installer script needed by an update was not found.
     #[error("{kind} not found: `{target}`")]
-    TargetNotFound { kind: String, target: String },
-
-    /// A configuration or session target matched multiple items.
-    #[error("ambiguous {kind} `{target}` matched {matches} items; pass the full ID")]
-    AmbiguousTarget {
-        kind: String,
-        target: String,
-        matches: usize,
-    },
+    UpdateTargetNotFound { kind: &'static str, target: String },
 
     /// User-provided CLI input failed validation.
     #[error("{0}")]
@@ -53,28 +44,3 @@ pub enum Error {
 
 /// Convenience result alias for CLI operations.
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[cfg(test)]
-mod tests {
-    use super::Error;
-
-    #[test]
-    fn preserves_legacy_target_and_binary_error_messages() {
-        assert_eq!(
-            Error::BinaryNotFound {
-                binary: "/missing/git".to_string(),
-            }
-            .to_string(),
-            "openvpn3 binary not found: `/missing/git`"
-        );
-        assert_eq!(
-            Error::AmbiguousTarget {
-                kind: "config".to_string(),
-                target: "Office".to_string(),
-                matches: 2,
-            }
-            .to_string(),
-            "ambiguous config `Office` matched 2 items; pass the full ID"
-        );
-    }
-}

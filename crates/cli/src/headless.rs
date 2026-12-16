@@ -1,159 +1,15 @@
-use std::collections::BTreeMap;
-
-use futures::future::join_all;
-
 use crate::cli::{Commands, ConfigCommands};
-use crate::update::UpdateOptions;
-use operettui_core::backend::VpnBackend;
-use operettui_core::domain::{
-    ConfigId, ImportConfigRequest, SessionAction, SessionId, SessionStatusKind, StatusSnapshot,
-};
-
 use crate::error::{Error, Result};
 use crate::output::{CommandOutcome, StatusSnapshot as StatusSnapshotDto};
-use operettui_core::error::Error as CoreError;
-
-/// Collects a full status snapshot from the configured backend for headless consumers.
-pub async fn collect_status(
-    backend: &dyn VpnBackend,
-    include_stats: bool,
-) -> Result<StatusSnapshot> {
-    let (version_res, configs_res, sessions_res) = tokio::join!(
-        backend.version(),
-        backend.list_configs(),
-        backend.list_sessions()
-    );
-
-    if matches!(
-        (&configs_res, &sessions_res),
-        (
-            Err(CoreError::BackendUnavailable { .. }),
-            Err(CoreError::BackendUnavailable { .. })
-        )
-    ) {
-        return Err(configs_res.expect_err("checked as unavailable").into());
-    }
-
-    let mut errors = Vec::new();
-    let version = match version_res {
-        Ok(v) => Some(v),
-        Err(err) => {
-            errors.push(err.to_string());
-            None
-        }
-    };
-    let configs = match configs_res {
-        Ok(list) => list,
-        Err(err) => {
-            errors.push(err.to_string());
-            Vec::new()
-        }
-    };
-    let sessions = match sessions_res {
-        Ok(list) => list,
-        Err(err) => {
-            errors.push(err.to_string());
-            Vec::new()
-        }
-    };
-
-    let capabilities = backend.capabilities();
-    let mut stats = BTreeMap::new();
-    if include_stats && capabilities.session_stats && !sessions.is_empty() {
-        let fetched = join_all(sessions.iter().map(|session| async {
-            let res = backend.session_stats(&session.id).await;
-            (session.id.clone(), res)
-        }))
-        .await;
-        for (id, res) in fetched {
-            if let Ok(entry) = res {
-                stats.insert(id, entry);
-            }
-        }
-    }
-
-    let connected_count = sessions
-        .iter()
-        .filter(|s| s.status_kind == SessionStatusKind::Connected)
-        .count();
-    let paused_count = sessions
-        .iter()
-        .filter(|s| s.status_kind == SessionStatusKind::Paused)
-        .count();
-
-    Ok(StatusSnapshot {
-        version,
-        backend: backend.backend_name().to_string(),
-        capabilities,
-        configs,
-        sessions,
-        stats,
-        connected_count,
-        paused_count,
-        errors,
-    })
-}
-
-/// Resolves a configuration id or profile name to a unique config id.
-pub async fn resolve_config_id(backend: &dyn VpnBackend, target: &str) -> Result<ConfigId> {
-    if backend.recognizes_config_id(target) {
-        return Ok(ConfigId::new(target));
-    }
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err(Error::TargetNotFound {
-            kind: "config".to_string(),
-            target: target.to_string(),
-        });
-    }
-    let configs = backend.list_configs().await?;
-    resolve_unique(
-        &configs,
-        "config",
-        target,
-        trimmed,
-        |c| c.id.as_str(),
-        |c, t| c.name == t,
-        |c, t| c.name.eq_ignore_ascii_case(t),
-    )
-    .map(ConfigId::new)
-}
-
-/// Resolves a session id, config name, or tunnel device to a unique session id.
-pub async fn resolve_session_id(backend: &dyn VpnBackend, target: &str) -> Result<SessionId> {
-    if backend.recognizes_session_id(target) {
-        return Ok(SessionId::new(target));
-    }
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err(Error::TargetNotFound {
-            kind: "session".to_string(),
-            target: target.to_string(),
-        });
-    }
-    let sessions = backend.list_sessions().await?;
-    resolve_unique(
-        &sessions,
-        "session",
-        target,
-        trimmed,
-        |s| s.id.as_str(),
-        |s, t| s.config_name == t || s.device.as_deref() == Some(t),
-        |s, t| {
-            s.config_name.eq_ignore_ascii_case(t)
-                || s.device
-                    .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case(t))
-        },
-    )
-    .map(SessionId::new)
-}
+use crate::update::UpdateOptions;
+use operettui_core::domain::{ImportConfigRequest, SessionAction};
+use operettui_core::service::{StatusSnapshot, Target, VpnService};
 
 /// Executes a headless CLI subcommand and formats the output string.
-pub async fn execute_subcommand(backend: &dyn VpnBackend, command: Commands) -> Result<String> {
+pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<String> {
     match command {
         Commands::Status { json, no_stats } => {
-            let snapshot = collect_status(backend, !no_stats).await?;
+            let snapshot = vpn.status(!no_stats).await?;
             if json {
                 serialize_json(&StatusSnapshotDto::from(&snapshot))
             } else {
@@ -161,23 +17,23 @@ pub async fn execute_subcommand(backend: &dyn VpnBackend, command: Commands) -> 
             }
         }
         Commands::Connect { target, json } => {
-            let config_id = resolve_config_id(backend, &target).await?;
-            let message = backend.start_session(&config_id).await?.message;
+            let (config_id, outcome) = vpn.start_session(Target::AliasOrId(&target)).await?;
+            let message = outcome.message;
             format_outcome("connect", config_id.as_str().to_string(), message, json)
         }
         Commands::Disconnect { target, json } => {
-            run_manage_subcommand(backend, &target, SessionAction::Disconnect, json).await
+            run_manage_subcommand(vpn, &target, SessionAction::Disconnect, json).await
         }
         Commands::Pause { target, json } => {
-            run_manage_subcommand(backend, &target, SessionAction::Pause, json).await
+            run_manage_subcommand(vpn, &target, SessionAction::Pause, json).await
         }
         Commands::Resume { target, json } => {
-            run_manage_subcommand(backend, &target, SessionAction::Resume, json).await
+            run_manage_subcommand(vpn, &target, SessionAction::Resume, json).await
         }
         Commands::Restart { target, json } => {
-            run_manage_subcommand(backend, &target, SessionAction::Restart, json).await
+            run_manage_subcommand(vpn, &target, SessionAction::Restart, json).await
         }
-        Commands::Config { command } => execute_config_subcommand(backend, command).await,
+        Commands::Config { command } => execute_config_subcommand(vpn, command).await,
         Commands::Update {
             check,
             repo,
@@ -201,10 +57,7 @@ pub async fn execute_subcommand(backend: &dyn VpnBackend, command: Commands) -> 
     }
 }
 
-async fn execute_config_subcommand(
-    backend: &dyn VpnBackend,
-    command: ConfigCommands,
-) -> Result<String> {
+async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) -> Result<String> {
     match command {
         ConfigCommands::Import {
             file,
@@ -213,14 +66,13 @@ async fn execute_config_subcommand(
             tags,
             json,
         } => {
-            require_capability(backend.capabilities().import_config, "config-import")?;
             let req = ImportConfigRequest {
                 file_path: file,
                 name,
                 persistent: !ephemeral,
                 tags,
             };
-            let imported = backend.import_config(&req).await?;
+            let imported = vpn.import_config(&req).await?;
             format_outcome(
                 "config-import",
                 imported.id.as_str().to_string(),
@@ -229,9 +81,8 @@ async fn execute_config_subcommand(
             )
         }
         ConfigCommands::Remove { target, json } => {
-            require_capability(backend.capabilities().remove_config, "config-remove")?;
-            let config_id = resolve_config_id(backend, &target).await?;
-            let message = backend.remove_config(&config_id).await?.message;
+            let (config_id, outcome) = vpn.remove_config(Target::AliasOrId(&target)).await?;
+            let message = outcome.message;
             format_outcome(
                 "config-remove",
                 config_id.as_str().to_string(),
@@ -244,9 +95,10 @@ async fn execute_config_subcommand(
             new_name,
             json,
         } => {
-            require_capability(backend.capabilities().manage_config, "config-rename")?;
-            let config_id = resolve_config_id(backend, &target).await?;
-            let message = backend.rename_config(&config_id, &new_name).await?.message;
+            let (config_id, outcome) = vpn
+                .rename_config(Target::AliasOrId(&target), &new_name)
+                .await?;
+            let message = outcome.message;
             format_outcome(
                 "config-rename",
                 config_id.as_str().to_string(),
@@ -258,37 +110,20 @@ async fn execute_config_subcommand(
 }
 
 async fn run_manage_subcommand(
-    backend: &dyn VpnBackend,
+    vpn: &VpnService,
     target: &str,
     action: SessionAction,
     json: bool,
 ) -> Result<String> {
-    let capabilities = backend.capabilities();
-    let supported = match action {
-        SessionAction::Pause | SessionAction::Resume => capabilities.pause_resume,
-        SessionAction::Restart => capabilities.restart,
-        SessionAction::Disconnect => true,
-    };
-    require_capability(supported, action.label())?;
-    let session_id = resolve_session_id(backend, target).await?;
-    let message = backend.manage_session(&session_id, action).await?.message;
+    let (session_id, outcome) = vpn
+        .manage_session(Target::AliasOrId(target), action)
+        .await?;
     format_outcome(
         action.label(),
-        session_id.as_str().to_string(),
-        message,
+        session_id.to_string(),
+        outcome.message,
         json,
     )
-}
-
-fn require_capability(supported: bool, operation: &str) -> Result<()> {
-    if supported {
-        Ok(())
-    } else {
-        Err(CoreError::UnsupportedOperation {
-            operation: operation.to_string(),
-        }
-        .into())
-    }
 }
 
 fn format_outcome(action: &str, target: String, message: String, json: bool) -> Result<String> {
@@ -309,16 +144,25 @@ fn format_outcome(action: &str, target: String, message: String, json: bool) -> 
 
 fn format_status_text(snapshot: &StatusSnapshot) -> String {
     let mut lines = Vec::new();
-    let version = snapshot.version.as_deref().unwrap_or("unknown");
+    let dto = StatusSnapshotDto::from(snapshot);
+    let version = dto.version.as_deref().unwrap_or("unknown");
     lines.push(format!("Backend: {} ({version})", snapshot.backend));
-    lines.push(format!("Configs: {}", snapshot.configs.len()));
-    lines.push(format!(
-        "Sessions: {} ({} connected, {} paused)",
-        snapshot.sessions.len(),
-        snapshot.connected_count,
-        snapshot.paused_count
-    ));
-    for session in &snapshot.sessions {
+    lines.push(if snapshot.inventory.configs.is_ok() {
+        format!("Configs: {}", dto.configs.len())
+    } else {
+        "Configs: unavailable".to_string()
+    });
+    lines.push(if snapshot.inventory.sessions.is_ok() {
+        format!(
+            "Sessions: {} ({} connected, {} paused)",
+            dto.sessions.len(),
+            dto.connected_count,
+            dto.paused_count
+        )
+    } else {
+        "Sessions: unavailable".to_string()
+    });
+    for session in snapshot.inventory.sessions.iter().flatten() {
         let dev = session.device.as_deref().unwrap_or("-");
         let endpoint = session.connected_to.as_deref().unwrap_or("-");
         lines.push(format!(
@@ -328,7 +172,7 @@ fn format_status_text(snapshot: &StatusSnapshot) -> String {
             session.status
         ));
     }
-    for err in &snapshot.errors {
+    for err in &dto.errors {
         lines.push(format!("Error: {err}"));
     }
     lines.join("\n")
@@ -341,78 +185,26 @@ fn serialize_json<T: serde::Serialize>(value: &T) -> Result<String> {
     })
 }
 
-fn resolve_unique<T, P, E, C>(
-    items: &[T],
-    kind: &str,
-    id_target: &str,
-    alias_target: &str,
-    path_of: P,
-    exact_match: E,
-    ci_match: C,
-) -> Result<String>
-where
-    P: Fn(&T) -> &str,
-    E: Fn(&T, &str) -> bool,
-    C: Fn(&T, &str) -> bool,
-{
-    if let Some(item) = items.iter().find(|item| path_of(item) == id_target) {
-        return Ok(path_of(item).to_string());
-    }
-
-    let exact: Vec<&str> = items
-        .iter()
-        .filter(|item| exact_match(item, alias_target))
-        .map(&path_of)
-        .collect();
-    if exact.len() == 1 {
-        return Ok(exact[0].to_string());
-    }
-    if exact.len() > 1 {
-        return Err(Error::AmbiguousTarget {
-            kind: kind.to_string(),
-            target: id_target.to_string(),
-            matches: exact.len(),
-        });
-    }
-
-    let ci: Vec<&str> = items
-        .iter()
-        .filter(|item| ci_match(item, alias_target))
-        .map(&path_of)
-        .collect();
-    if ci.len() == 1 {
-        return Ok(ci[0].to_string());
-    }
-    if ci.len() > 1 {
-        return Err(Error::AmbiguousTarget {
-            kind: kind.to_string(),
-            target: id_target.to_string(),
-            matches: ci.len(),
-        });
-    }
-
-    Err(Error::TargetNotFound {
-        kind: kind.to_string(),
-        target: id_target.to_string(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
 
     use super::*;
-    use operettui_core::backend::LogStream;
+    use operettui_core::backend::{LogStream, VpnBackend};
     use operettui_core::domain::{
-        ActionOutcome, BackendCapabilities, ConfigProfile, ImportedConfig, Session, SessionStats,
+        ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportedConfig, Session,
+        SessionId, SessionStats, SessionStatusKind,
     };
-    use operettui_core::error::Result as CoreResult;
+    use operettui_core::error::{Error as CoreError, Result as CoreResult};
 
     struct NonLinuxBackend {
         missing: bool,
+        fail_configs: bool,
+        fail_stats: bool,
         configs: Vec<ConfigProfile>,
         sessions: Vec<Session>,
         capabilities: BackendCapabilities,
@@ -423,6 +215,8 @@ mod tests {
         fn sample() -> Self {
             Self {
                 missing: false,
+                fail_configs: false,
+                fail_stats: false,
                 configs: vec![
                     ConfigProfile {
                         id: ConfigId::new("config:rack"),
@@ -480,18 +274,20 @@ mod tests {
             self.capabilities
         }
 
-        fn recognizes_config_id(&self, target: &str) -> bool {
-            target.starts_with("config:")
+        fn parse_config_id(&self, target: &str) -> Option<ConfigId> {
+            target.starts_with("config:").then(|| ConfigId::new(target))
         }
 
-        fn recognizes_session_id(&self, target: &str) -> bool {
-            target.starts_with("session:")
+        fn parse_session_id(&self, target: &str) -> Option<SessionId> {
+            target
+                .starts_with("session:")
+                .then(|| SessionId::new(target))
         }
 
         async fn version(&self) -> CoreResult<String> {
             if self.missing {
                 return Err(CoreError::BackendUnavailable {
-                    message: "openvpn3 binary not found: `openvpn3`".to_string(),
+                    message: "fake backend unavailable".to_string(),
                 });
             }
             Ok("FakeVPN/1.0".to_string())
@@ -505,6 +301,11 @@ mod tests {
             if self.missing {
                 return Err(CoreError::BackendUnavailable {
                     message: "fake backend unavailable".to_string(),
+                });
+            }
+            if self.fail_configs {
+                return Err(CoreError::BackendFailure {
+                    message: "config lookup failed".to_string(),
                 });
             }
             Ok(self.configs.clone())
@@ -528,6 +329,11 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push(format!("stats:{}", session_id.as_str()));
+            if self.fail_stats {
+                return Err(CoreError::BackendFailure {
+                    message: "stats lookup failed".to_string(),
+                });
+            }
             Ok(SessionStats {
                 tun_bytes_in: 4096,
                 tun_bytes_out: 2048,
@@ -615,42 +421,76 @@ mod tests {
 
     #[tokio::test]
     async fn collects_status_with_and_without_stats() {
-        let backend = NonLinuxBackend::sample();
-        let snap = collect_status(&backend, true).await.expect("status");
+        let backend = Arc::new(NonLinuxBackend::sample());
+        let vpn = VpnService::new(backend.clone());
+        let snap = StatusSnapshotDto::from(&vpn.status(true).await.expect("status"));
         assert_eq!(snap.connected_count, 1);
         assert_eq!(snap.paused_count, 0);
         assert_eq!(snap.configs.len(), 2);
         assert_eq!(
-            snap.stats
-                .get(&SessionId::new("session:rack"))
-                .map(|s| s.tun_bytes_in),
+            snap.stats.get("session:rack").map(|s| s.tun_bytes_in),
             Some(4096)
         );
 
-        let snap_no_stats = collect_status(&backend, false).await.expect("no stats");
+        let snap_no_stats = StatusSnapshotDto::from(&vpn.status(false).await.expect("no stats"));
         assert_eq!(snap_no_stats.stats, BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn status_reports_inventory_and_stats_failures_independently() {
+        let mut backend = NonLinuxBackend::sample();
+        backend.fail_configs = true;
+        backend.fail_stats = true;
+        let vpn = VpnService::new(Arc::new(backend));
+        let output = execute_subcommand(
+            &vpn,
+            Commands::Status {
+                json: true,
+                no_stats: false,
+            },
+        )
+        .await
+        .expect("partial status succeeds");
+        let json: serde_json::Value = serde_json::from_str(&output).expect("status JSON");
+        assert_eq!(json["configs"], serde_json::json!([]));
+        assert_eq!(json["sessions"][0]["path"], "session:rack");
+        assert_eq!(json["stats"], serde_json::json!({}));
+        assert_eq!(json["observations"]["configs_available"], false);
+        assert_eq!(json["observations"]["sessions_available"], true);
+        assert_eq!(
+            json["observations"]["stats_errors"]["session:rack"],
+            "stats lookup failed"
+        );
+        assert_eq!(json["errors"], serde_json::json!(["config lookup failed"]));
+
+        let text = format_status_text(&vpn.status(false).await.expect("partial status"));
+        assert!(text.contains("Configs: unavailable"));
+        assert!(text.contains("Sessions: 1 (1 connected, 0 paused)"));
     }
 
     #[tokio::test]
     async fn resolves_targets_and_reports_missing_or_ambiguous() {
         let mut backend = NonLinuxBackend::sample();
+        let vpn = VpnService::new(Arc::new(NonLinuxBackend::sample()));
         assert_eq!(
-            resolve_config_id(&backend, "racknerd")
+            vpn.start_session(Target::AliasOrId("racknerd"))
                 .await
                 .expect("ci match")
+                .0
                 .as_str(),
             "config:rack"
         );
         assert_eq!(
-            resolve_session_id(&backend, "tun0")
+            vpn.manage_session(Target::AliasOrId("tun0"), SessionAction::Disconnect)
                 .await
                 .expect("device match")
+                .0
                 .as_str(),
             "session:rack"
         );
         assert!(matches!(
-            resolve_config_id(&backend, "missing").await,
-            Err(Error::TargetNotFound { .. })
+            vpn.start_session(Target::AliasOrId("missing")).await,
+            Err(CoreError::TargetNotFound { .. })
         ));
 
         backend.configs.push(ConfigProfile {
@@ -668,8 +508,10 @@ mod tests {
             acl: None,
         });
         assert!(matches!(
-            resolve_config_id(&backend, "Office").await,
-            Err(Error::AmbiguousTarget { matches: 2, .. })
+            VpnService::new(Arc::new(backend))
+                .start_session(Target::AliasOrId("Office"))
+                .await,
+            Err(CoreError::AmbiguousTarget { matches: 2, .. })
         ));
     }
 
@@ -677,9 +519,11 @@ mod tests {
     async fn explicit_opaque_ids_bypass_failed_listing() {
         let mut backend = NonLinuxBackend::sample();
         backend.missing = true;
+        let backend = Arc::new(backend);
+        let vpn = VpnService::new(backend.clone());
 
         let output = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Disconnect {
                 target: "session:rack".to_string(),
                 json: true,
@@ -691,7 +535,7 @@ mod tests {
         assert_eq!(outcome.target, "session:rack");
 
         let output = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Connect {
                 target: "config:office".to_string(),
                 json: true,
@@ -710,12 +554,26 @@ mod tests {
     async fn opaque_ids_are_compared_before_trimming_aliases() {
         let mut backend = NonLinuxBackend::sample();
         backend.configs[1].id = ConfigId::new("office ");
+        backend.sessions[0].id = SessionId::new(" session:rack ");
+        let vpn = VpnService::new(Arc::new(backend));
         assert_eq!(
-            resolve_config_id(&backend, "office ")
+            vpn.start_session(Target::AliasOrId("office "))
                 .await
                 .expect("verbatim ID wins")
+                .0
                 .as_str(),
             "office "
+        );
+        assert_eq!(
+            vpn.manage_session(
+                Target::AliasOrId(" session:rack "),
+                SessionAction::Disconnect
+            )
+            .await
+            .expect("verbatim padded session ID wins")
+            .0
+            .as_str(),
+            " session:rack "
         );
     }
 
@@ -732,6 +590,8 @@ mod tests {
             remove_config: false,
             manage_config: false,
         };
+        let backend = Arc::new(backend);
+        let vpn = VpnService::new(backend.clone());
         let commands = vec![
             Commands::Pause {
                 target: "session:rack".to_string(),
@@ -766,7 +626,7 @@ mod tests {
         ];
 
         for command in commands {
-            let err = execute_subcommand(&backend, command)
+            let err = execute_subcommand(&vpn, command)
                 .await
                 .expect_err("unsupported operation must fail");
             assert!(matches!(
@@ -775,13 +635,66 @@ mod tests {
             ));
         }
         assert!(backend.calls.lock().expect("calls lock").is_empty());
+
+        let session_id = SessionId::new("session:already-selected");
+        let config_id = ConfigId::new("config:already-selected");
+        let request = ImportConfigRequest {
+            file_path: PathBuf::from("profile.ovpn"),
+            name: None,
+            persistent: true,
+            tags: Vec::new(),
+        };
+        for result in [
+            vpn.manage_session(Target::Id(&session_id), SessionAction::Resume)
+                .await
+                .map(|_| ()),
+            vpn.session_stats(&session_id).await.map(|_| ()),
+            vpn.stream_logs(&session_id, 4).await.map(|_| ()),
+            vpn.import_config(&request).await.map(|_| ()),
+            vpn.remove_config(Target::Id(&config_id)).await.map(|_| ()),
+            vpn.rename_config(Target::Id(&config_id), "Renamed")
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(CoreError::UnsupportedOperation { .. })
+            ));
+        }
+        assert!(backend.calls.lock().expect("calls lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn typed_ids_skip_discovery_and_stats_respect_capabilities() {
+        let mut backend = NonLinuxBackend::sample();
+        backend.capabilities.session_stats = false;
+        let backend = Arc::new(backend);
+        let vpn = VpnService::new(backend.clone());
+        let id = ConfigId::new("opaque ID with spaces ");
+        let (actual, _) = vpn.start_session(Target::Id(&id)).await.expect("start");
+        assert_eq!(actual, id);
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            vec!["start:opaque ID with spaces "]
+        );
+        let snapshot = vpn.status(true).await.expect("status");
+        assert!(snapshot.stats.is_none());
+        assert!(
+            !backend
+                .calls
+                .lock()
+                .expect("calls lock")
+                .iter()
+                .any(|call| call.starts_with("stats:"))
+        );
     }
 
     #[tokio::test]
     async fn executes_headless_subcommands_and_handles_missing_binary() {
-        let backend = NonLinuxBackend::sample();
+        let backend = Arc::new(NonLinuxBackend::sample());
+        let vpn = VpnService::new(backend.clone());
         let out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Connect {
                 target: "Office".to_string(),
                 json: true,
@@ -795,7 +708,7 @@ mod tests {
         assert_eq!(parsed.target, "config:office");
 
         let pause_out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Pause {
                 target: "tun0".to_string(),
                 json: true,
@@ -809,21 +722,20 @@ mod tests {
 
         let mut missing_backend = NonLinuxBackend::sample();
         missing_backend.missing = true;
-        let err = collect_status(&missing_backend, true)
+        let err = VpnService::new(Arc::new(missing_backend))
+            .status(true)
             .await
             .expect_err("binary missing propagates");
-        assert!(matches!(
-            err,
-            Error::Core(CoreError::BackendUnavailable { .. })
-        ));
+        assert!(matches!(err, CoreError::BackendUnavailable { .. }));
     }
 
     #[tokio::test]
     async fn executes_config_import_remove_and_rename_subcommands() {
-        let backend = NonLinuxBackend::sample();
+        let backend = Arc::new(NonLinuxBackend::sample());
+        let vpn = VpnService::new(backend.clone());
 
         let import_out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Config {
                 command: ConfigCommands::Import {
                     file: std::path::PathBuf::from("/tmp/corp.ovpn"),
@@ -844,7 +756,7 @@ mod tests {
         assert!(parsed_import.message.contains("CorpVPN"));
 
         let eph_out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Config {
                 command: ConfigCommands::Import {
                     file: std::path::PathBuf::from("/tmp/guest.ovpn"),
@@ -860,7 +772,7 @@ mod tests {
         assert!(eph_out.contains("guest"));
 
         let remove_out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Config {
                 command: ConfigCommands::Remove {
                     target: "RackNerd".to_string(),
@@ -876,7 +788,7 @@ mod tests {
         assert_eq!(parsed_remove.target, "config:rack");
 
         let rename_out = execute_subcommand(
-            &backend,
+            &vpn,
             Commands::Config {
                 command: ConfigCommands::Rename {
                     target: "config:office".to_string(),

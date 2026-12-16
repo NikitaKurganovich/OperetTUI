@@ -1,5 +1,5 @@
 [package]
-name = "operettui-platform-linux"
+name = "operettui-backend-openvpn3"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,6 @@ description = "Linux OpenVPN 3 CLI adapter for OperetTUI"
 
 [dependencies]
 async-trait.workspace = true
-clap.workspace = true
 futures.workspace = true
 operettui-core = { path = "../core" }
 serde.workspace = true

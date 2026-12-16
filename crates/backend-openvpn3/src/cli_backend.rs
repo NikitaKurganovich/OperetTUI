@@ -52,19 +52,19 @@ const LOG_CHANNEL_CAPACITY: usize = 256;
 /// `kill_on_drop(true)`, so it is terminated as well.
 #[derive(Debug)]
 pub struct CliLogStream {
-    rx: mpsc::Receiver<LogEntry>,
+    rx: mpsc::Receiver<Result<LogEntry>>,
     task: JoinHandle<()>,
 }
 
 impl CliLogStream {
     #[must_use]
-    pub fn new(rx: mpsc::Receiver<LogEntry>, task: JoinHandle<()>) -> Self {
+    pub fn new(rx: mpsc::Receiver<Result<LogEntry>>, task: JoinHandle<()>) -> Self {
         Self { rx, task }
     }
 }
 
 impl Stream for CliLogStream {
-    type Item = LogEntry;
+    type Item = Result<LogEntry>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.rx.poll_recv(cx)
@@ -199,12 +199,18 @@ impl VpnBackend for CliBackend {
         }
     }
 
-    fn recognizes_config_id(&self, target: &str) -> bool {
-        target.starts_with("/net/openvpn/v3/configuration/")
+    fn parse_config_id(&self, target: &str) -> Option<ConfigId> {
+        let trimmed = target.trim();
+        trimmed
+            .starts_with("/net/openvpn/v3/configuration/")
+            .then(|| ConfigId::new(trimmed))
     }
 
-    fn recognizes_session_id(&self, target: &str) -> bool {
-        target.starts_with("/net/openvpn/v3/sessions/")
+    fn parse_session_id(&self, target: &str) -> Option<SessionId> {
+        let trimmed = target.trim();
+        trimmed
+            .starts_with("/net/openvpn/v3/sessions/")
+            .then(|| SessionId::new(trimmed))
     }
 
     async fn version(&self) -> Result<String> {
@@ -275,6 +281,7 @@ impl VpnBackend for CliBackend {
     }
 
     async fn stream_logs(&self, session_id: &SessionId, log_level: u8) -> Result<LogStream> {
+        validate_cli_arg("session ID", session_id.as_str())?;
         let level_arg = log_level.to_string();
         let mut child = Command::new(&self.binary)
             .args([
@@ -317,12 +324,14 @@ impl VpnBackend for CliBackend {
                     }, if stdout_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(parse_log_line(&line)).await.is_err() {
-                                    break;
+                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
+                                    return;
                                 }
                             }
-                            Ok(None) | Err(_) => {
-                                stdout_lines = None;
+                            Ok(None) => stdout_lines = None,
+                            Err(err) => {
+                                let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                return;
                             }
                         }
                     }
@@ -334,19 +343,30 @@ impl VpnBackend for CliBackend {
                     }, if stderr_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(parse_log_line(&line)).await.is_err() {
-                                    break;
+                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
+                                    return;
                                 }
                             }
-                            Ok(None) | Err(_) => {
-                                stderr_lines = None;
+                            Ok(None) => stderr_lines = None,
+                            Err(err) => {
+                                let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                return;
                             }
                         }
                     }
                 }
             }
 
-            let _ = child.wait().await;
+            let error = match child.wait().await {
+                Ok(status) if status.success() => return,
+                Ok(status) => ProcessError::CommandFailed {
+                    command: "openvpn3 log".to_string(),
+                    code: status.code(),
+                    message: "log process exited unsuccessfully".to_string(),
+                },
+                Err(err) => ProcessError::Io(err),
+            };
+            let _ = tx.send(Err(error.into())).await;
         });
 
         Ok(Box::pin(CliLogStream::new(rx, task)))

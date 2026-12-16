@@ -4,10 +4,10 @@ use clap::Args;
 
 const MAX_LOG_LEVEL: u8 = 6;
 
-/// `OpenVPN` 3 Linux options exposed only by the Linux composition root.
+/// `OpenVPN` 3 Linux options exposed for compatibility with existing callers.
 #[derive(Debug, Clone, Args)]
-#[group(id = "linux")]
-pub struct LinuxCliOptions {
+#[group(id = "openvpn3")]
+pub struct OpenVpn3Options {
     /// Path or executable name of the `openvpn3` CLI binary.
     #[arg(
         long = "openvpn3-bin",
@@ -50,7 +50,7 @@ mod tests {
     #[derive(Debug, Parser)]
     struct TestParser {
         #[command(flatten)]
-        options: LinuxCliOptions,
+        options: OpenVpn3Options,
     }
 
     #[test]

@@ -1,11 +1,11 @@
-//! Crossterm → core input mapping (terminal adapter boundary).
+//! Crossterm to TUI key mapping.
 
+use crate::key::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::event::{
     KeyCode as CtCode, KeyEvent as CtEvent, KeyEventKind as CtKind, KeyModifiers as CtMods,
 };
-use operettui_core::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-/// Maps a Crossterm key event into a platform-neutral core key event.
+/// Maps a Crossterm key event into a TUI key event.
 #[must_use]
 pub fn map_key_event(event: CtEvent) -> KeyEvent {
     KeyEvent::with_kind(

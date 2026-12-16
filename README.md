@@ -2,7 +2,7 @@
 
 A terminal user interface (TUI) and headless CLI for managing [OpenVPN 3 Linux](https://github.com/OpenVPN/openvpn3-linux) configurations and VPN sessions, built in Rust with [Ratatui](https://ratatui.rs/) and [Tokio](https://tokio.rs/), plus a native [Omarchy Shell](https://omarchy.org/) toolbar widget.
 
-> See [docs/PLAN.md](docs/PLAN.md) for the cross-platform roadmap covering macOS & Windows (**OpenVPN Connect v3** + **OpenVPN Community `--management` fallback**).
+> See [the CLI-first architecture plan](docs/CLI_FIRST_ARCHITECTURE_PLAN.md) for backend selection, OpenVPN Community lifecycle work, and cross-platform investigations. OpenVPN 3 Linux is the current production backend.
 
 ## Features
 
@@ -143,64 +143,60 @@ Pass `--system` if you prefer `/usr/local/bin` over `~/.local/bin`, or invoke th
 
 ## Architecture
 
-OperetTUI is a Cargo workspace with one final `operettui` binary. The root
-package is only the composition root: it parses CLI arguments, selects the
-Linux backend, and dispatches either headless commands or the terminal runner.
+OperetTUI is a Cargo workspace with one `operettui` executable. The root
+composes the selected backend, CLI presentation, and optional TUI.
 
 ```text
-.
-├── Cargo.toml                      # Root binary package + shared workspace deps/lints
-├── crates/
-│   ├── core/                       # Platform-neutral application core
-│   │   └── src/
-│   │       ├── app/                # Encapsulated App state + backend commands/events
-│   │       ├── backend.rs          # VpnBackend port + neutral boxed LogStream
-│   │       ├── domain.rs           # Domain models + ConfigId / SessionId newtypes
-│   │       ├── error.rs            # Neutral backend/application error categories
-│   │       ├── input.rs            # Core key events, key codes, and modifiers
-│   │       └── ports.rs            # Import-path filesystem port
-│   ├── platform-linux/             # OpenVPN 3 Linux adapter
-│   │   └── src/
-│   │       ├── cli_backend.rs      # Tokio process backend + owned CliLogStream
-│   │       ├── dto.rs              # Raw OpenVPN JSON DTOs -> domain mappings
-│   │       ├── error.rs            # Process errors -> core error mappings
-│   │       └── parser.rs           # OpenVPN JSON/text parsing
-│   ├── terminal/                   # Interactive terminal adapter
-│   │   └── src/
-│   │       ├── input.rs            # Crossterm -> core input mapping
-│   │       ├── paths.rs            # Real ImportPathPort filesystem implementation
-│   │       ├── runner.rs           # Tokio event loop + backend dispatch
-│   │       └── ui/                 # Ratatui rendering, themes, and formatters
-│   └── cli/                        # Headless/update adapter
-│       ├── build.rs                # Embeds git SHA & dirty state into --version
-│       └── src/
-│           ├── cli.rs              # Clap options and subcommands
-│           ├── headless.rs         # Status aggregation + target resolution
-│           ├── output.rs           # Stable public JSON/text DTOs and mappings
-│           └── update.rs           # Git update checks and self-upgrades
-├── src/main.rs                     # Composition root; produces the only binary
-├── tests/                          # Unix CLI integration + installer suites
-└── extensions/omarchy-shell/       # Omarchy bar widget + Node model tests
+Cargo.toml                      # Workspace and default-enabled tui feature
+src/
+  main.rs                       # Composition root
+  openvpn3_options.rs           # Legacy OpenVPN 3 argument compatibility
+crates/
+  core/src/
+    backend.rs                  # VpnBackend and fallible live LogStream
+    domain.rs                   # VPN domain and opaque typed IDs
+    error.rs                    # Shared operation and lookup errors
+    service.rs                  # Shared execution, resolution, capabilities, observations
+  backend-openvpn3/src/         # OpenVPN 3 Linux process, parser, and wire DTO implementation
+  cli/src/                      # Clap commands, stable JSON DTOs, text presentation, updates
+  tui/src/
+    app/                        # TUI state and commands/events
+    key.rs                      # Internal key representation
+    ports.rs                    # Import path interface for the state machine
+    input.rs                    # Crossterm mapping
+    paths.rs                    # Native import path handling
+    runner.rs                   # Event loop using the shared VpnService
+    ui/                         # Ratatui rendering
+extensions/omarchy-shell/       # External CLI client and model tests
+tests/                          # Binary and Unix process integration tests
 ```
 
-Dependency direction is enforced by crate boundaries: `core` depends on no
-other workspace crate; Linux, terminal, and CLI adapters depend on `core`; the
-root depends on all adapters. Terminal code never selects a concrete backend,
-and no OpenVPN CLI flags, D-Bus types, Serde/JSON DTOs, Tokio channels,
-Crossterm, Ratatui, or direct filesystem discovery leak into core.
+Core depends on no workspace crate. Backend, CLI, and TUI modules depend on
+core. CLI and TUI execute VPN operations through the same `VpnService`, which
+owns an injected backend and enforces supported operations. UI affordances use
+the shared capability rules. Backend-specific CLI options stay at the
+composition root. Core contains no TUI state, key events, filesystem completion,
+Clap, Serde/JSON, Tokio, Crossterm, or Ratatui.
 
-Backend capabilities reach `App` at startup and gate unsupported interactive
-actions, footer hints, help entries, stats, and log attachment. Public headless
-JSON retains its established field names (`path` and uppercase stats keys),
-while core uses opaque typed IDs and neutral domain models. Only documented
-session-stat metrics are emitted; unknown backend-specific fields are no longer
-round-tripped (the bundled extension consumes only documented metrics).
-Headless target resolution compares opaque IDs verbatim before trying aliases.
-Backends can recognize their own explicit IDs to bypass listing, keeping D-Bus
-syntax inside the Linux adapter and allowing direct actions when listing fails.
+Omarchy continues to invoke the CLI as subprocesses. Public JSON preserves
+`path`, status tags, uppercase stats keys, and command outcomes. An additive
+`observations` object identifies failed inventory reads and stats failures.
+The plugin preserves opaque IDs separately from display strings and blocks
+actions that need unavailable inventory. Additional OpenVPN session-stat fields
+are passed through unchanged in value.
 
-Configurable TOML navigation/hot reload is a separate future milestone; current
-keybindings remain the fixed set above.
+```bash
+# Headless build with no Ratatui or Crossterm dependencies
+cargo build -p operettui --no-default-features
+cargo run -p operettui --no-default-features -- status --json
+```
+
+The default build keeps bare `operettui` as the TUI entry point. A CLI-only
+build requires a subcommand. Installers and self-update still use the default
+full build. This version uses OpenVPN 3 Linux. Backend switching remains
+follow-up work. The [architecture plan](docs/CLI_FIRST_ARCHITECTURE_PLAN.md)
+defines one active backend shared by the CLI, TUI, and Omarchy. To switch,
+users will edit OperetTUI config or use a built-in command that updates it.
 
 ## Development Checks
 
@@ -208,6 +204,8 @@ keybindings remain the fixed set above.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
+cargo clippy -p operettui --no-default-features --all-targets -- -D warnings
+cargo test -p operettui --no-default-features --all-targets
 node --test extensions/omarchy-shell/tests/model.test.mjs
 bash -n install.sh extensions/omarchy-shell/install.sh && bash tests/install_scripts.sh
 ```

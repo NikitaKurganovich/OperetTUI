@@ -28,6 +28,18 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Rust tests
         run: cargo test --workspace --all-targets
+      - name: Lint CLI-only build
+        run: cargo clippy -p operettui --no-default-features --all-targets -- -D warnings
+      - name: Test CLI-only build
+        run: cargo test -p operettui --no-default-features --all-targets
+      - name: Check CLI-only dependency graph
+        if: runner.os == 'Linux'
+        run: |
+          deps="$(cargo tree -p operettui --no-default-features -e normal --prefix none)"
+          if printf '%s\n' "$deps" | grep -Eq '^(operettui-tui|ratatui|crossterm) '; then
+            echo 'CLI-only build includes a terminal dependency' >&2
+            exit 1
+          fi
       - name: Run Omarchy extension model tests
         run: node --test extensions/omarchy-shell/tests/model.test.mjs
       - name: Check and test installation scripts

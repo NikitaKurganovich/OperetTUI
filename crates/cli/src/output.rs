@@ -6,14 +6,16 @@
 //! `path` and the uppercase `BYTES_IN`-style stats keys that consumers
 //! (e.g. the Omarchy extension) depend on.
 //!
-//! Compatibility decision: session stats serialize only the supported
-//! metrics listed in [`SessionStatsDto`]. Unknown backend-specific fields
-//! previously round-tripped via an untyped `extra` map in core; they are no
-//! longer retained (verified: no in-repo consumer reads unknown fields).
+//! Unknown backend-specific session stats are flattened back into the JSON
+//! object from their raw representation, without coercing values.
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+
+use operettui_core::service::StatusSnapshot as VpnStatus;
 
 use operettui_core::domain::{
     BackendCapabilities, ConfigAcl, ConfigProfile, Session, SessionStats, SessionStatusKind,
@@ -154,6 +156,12 @@ pub struct SessionStatsDto {
     pub keepalive_timeout: u64,
     #[serde(rename = "N_RECONNECT", default)]
     pub n_reconnect: u64,
+    #[serde(
+        flatten,
+        serialize_with = "serialize_extra_stats",
+        deserialize_with = "deserialize_extra_stats"
+    )]
+    pub extra: BTreeMap<String, String>,
 }
 
 impl From<&SessionStats> for SessionStatsDto {
@@ -169,8 +177,35 @@ impl From<&SessionStats> for SessionStatsDto {
             tun_packets_out: s.tun_packets_out,
             keepalive_timeout: s.keepalive_timeout,
             n_reconnect: s.n_reconnect,
+            extra: s.extra.clone(),
         }
     }
+}
+
+fn serialize_extra_stats<S>(
+    extra: &BTreeMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut map = serializer.serialize_map(Some(extra.len()))?;
+    for (key, value) in extra {
+        let raw = RawValue::from_string(value.clone()).map_err(serde::ser::Error::custom)?;
+        map.serialize_entry(key, &raw)?;
+    }
+    map.end()
+}
+
+fn deserialize_extra_stats<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let extra = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(extra
+        .into_iter()
+        .map(|(key, value)| (key, value.to_string()))
+        .collect())
 }
 
 /// Backend capabilities as exposed in `status --json`.
@@ -214,32 +249,64 @@ pub struct StatusSnapshot {
     pub connected_count: usize,
     pub paused_count: usize,
     pub errors: Vec<String>,
+    /// Added without changing the legacy inventory arrays or error strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<StatusObservations>,
 }
 
-impl From<&operettui_core::domain::StatusSnapshot> for StatusSnapshot {
-    fn from(snap: &operettui_core::domain::StatusSnapshot) -> Self {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusObservations {
+    pub configs_available: bool,
+    pub sessions_available: bool,
+    pub stats_errors: BTreeMap<String, String>,
+}
+
+impl From<&VpnStatus> for StatusSnapshot {
+    fn from(snap: &VpnStatus) -> Self {
+        let configs = snap.inventory.configs.as_deref().unwrap_or_default();
+        let sessions = snap.inventory.sessions.as_deref().unwrap_or_default();
+        let mut stats = BTreeMap::new();
+        let mut stats_errors = BTreeMap::new();
+        for (id, outcome) in snap.stats.iter().flatten() {
+            match outcome {
+                Ok(value) => {
+                    stats.insert(id.to_string(), SessionStatsDto::from(value));
+                }
+                Err(error) => {
+                    stats_errors.insert(id.to_string(), error.to_string());
+                }
+            }
+        }
+
         Self {
-            version: snap.version.clone(),
-            backend: snap.backend.clone(),
+            version: snap.version.as_ref().ok().cloned(),
+            backend: snap.backend.to_string(),
             capabilities: snap.capabilities.into(),
-            configs: snap.configs.iter().map(ConfigProfileDto::from).collect(),
-            sessions: snap.sessions.iter().map(SessionDto::from).collect(),
-            stats: snap
-                .stats
-                .iter()
-                .map(|(id, stats)| (id.as_str().to_string(), SessionStatsDto::from(stats)))
-                .collect(),
-            connected_count: snap.connected_count,
-            paused_count: snap.paused_count,
-            errors: snap.errors.clone(),
+            configs: configs.iter().map(ConfigProfileDto::from).collect(),
+            sessions: sessions.iter().map(SessionDto::from).collect(),
+            stats,
+            connected_count: count_sessions(sessions, SessionStatusKind::Connected),
+            paused_count: count_sessions(sessions, SessionStatusKind::Paused),
+            errors: [
+                snap.version.as_ref().err(),
+                snap.inventory.configs.as_ref().err(),
+                snap.inventory.sessions.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(ToString::to_string)
+            .collect(),
+            observations: Some(StatusObservations {
+                configs_available: snap.inventory.configs.is_ok(),
+                sessions_available: snap.inventory.sessions.is_ok(),
+                stats_errors,
+            }),
         }
     }
 }
 
-impl From<operettui_core::domain::StatusSnapshot> for StatusSnapshot {
-    fn from(snap: operettui_core::domain::StatusSnapshot) -> Self {
-        Self::from(&snap)
-    }
+fn count_sessions(sessions: &[Session], kind: SessionStatusKind) -> usize {
+    sessions.iter().filter(|s| s.status_kind == kind).count()
 }
 
 /// Structured result emitted by headless session control subcommands.

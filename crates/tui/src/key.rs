@@ -1,9 +1,7 @@
 //! Platform-neutral terminal input types.
 //!
-//! Core application logic consumes these types only. The terminal adapter
-//! maps Crossterm events into them, preserving press/repeat/release kinds
-//! and modifier composition (`CONTROL | ALT`, `contains`, `intersects`)
-//! that import-modal editing relies on.
+//! The TUI state machine uses these types to distinguish presses, repeats,
+//! releases, and combinations of modifiers.
 
 use std::ops::{BitOr, BitOrAssign};
 

@@ -9,12 +9,13 @@ use crate::domain::{
 };
 use crate::error::Result;
 
-/// Platform-neutral stream of log entries for an attached session.
+/// Platform-neutral live log stream. Clean termination ends the stream.
+/// A transport or backend failure emits a final error before termination.
 ///
 /// Concrete adapters own their transport (Tokio channel + reader task in the
 /// Linux adapter) behind this boxed stream; dropping the stream must cancel
 /// the underlying process/task (the Linux adapter retains `kill_on_drop`).
-pub type LogStream = Pin<Box<dyn Stream<Item = LogEntry> + Send + 'static>>;
+pub type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send + 'static>>;
 
 /// Abstraction over VPN backend operations (Linux CLI adapter now; cross-platform backends later).
 #[async_trait]
@@ -22,14 +23,14 @@ pub trait VpnBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn capabilities(&self) -> BackendCapabilities;
 
-    /// Returns whether `target` is an opaque configuration ID this backend can use directly.
-    fn recognizes_config_id(&self, _target: &str) -> bool {
-        false
+    /// Parses and normalizes an explicit configuration ID that can be used without listing.
+    fn parse_config_id(&self, _target: &str) -> Option<ConfigId> {
+        None
     }
 
-    /// Returns whether `target` is an opaque session ID this backend can use directly.
-    fn recognizes_session_id(&self, _target: &str) -> bool {
-        false
+    /// Parses and normalizes an explicit session ID that can be used without listing.
+    fn parse_session_id(&self, _target: &str) -> Option<SessionId> {
+        None
     }
 
     async fn version(&self) -> Result<String>;

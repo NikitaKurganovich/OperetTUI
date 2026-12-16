@@ -2,12 +2,16 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use operettui_backend_openvpn3::cli_backend::CliBackend;
 use operettui_cli::cli::Cli as SharedCli;
-use operettui_platform_linux::cli_backend::CliBackend;
-use operettui_platform_linux::cli_options::LinuxCliOptions;
-use operettui_terminal::runner::{RunnerOptions, run};
+use operettui_core::service::VpnService;
+#[cfg(feature = "tui")]
+use operettui_tui::runner::{RunnerOptions, run};
 
-/// Composition root for the Linux/OpenVPN 3 backend and the shared CLI.
+mod openvpn3_options;
+use openvpn3_options::OpenVpn3Options;
+
+/// Composes the CLI and optional TUI with the `OpenVPN` 3 backend.
 #[derive(Parser)]
 #[command(
     name = "operettui",
@@ -18,17 +22,17 @@ struct Cli {
     #[command(flatten)]
     shared: SharedCli,
     #[command(flatten)]
-    linux: LinuxCliOptions,
+    openvpn3: OpenVpn3Options,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut cli = Cli::parse();
-    let backend = Arc::new(CliBackend::new(cli.linux.openvpn3_bin.clone()));
+    let vpn = VpnService::new(Arc::new(CliBackend::new(&cli.openvpn3.openvpn3_bin)));
 
     if let Some(command) = cli.shared.command.take() {
         let json = command.wants_json();
-        return match operettui_cli::headless::execute_subcommand(backend.as_ref(), command).await {
+        return match operettui_cli::headless::execute_subcommand(&vpn, command).await {
             Ok(output) => {
                 println!("{output}");
                 ExitCode::SUCCESS
@@ -48,11 +52,25 @@ async fn main() -> ExitCode {
         };
     }
 
+    #[cfg(feature = "tui")]
+    return run_interactive(cli, vpn).await;
+    #[cfg(not(feature = "tui"))]
+    {
+        use clap::CommandFactory as _;
+
+        let _ = Cli::command().print_help();
+        eprintln!("\noperettui error: this build has no TUI. Specify a subcommand.");
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(feature = "tui")]
+async fn run_interactive(cli: Cli, vpn: VpnService) -> ExitCode {
     let options = RunnerOptions {
         refresh_interval: cli.shared.refresh_interval(),
-        log_level: cli.linux.log_level,
+        log_level: cli.openvpn3.log_level,
     };
-    match run(options, backend).await {
+    match run(options, vpn).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("operettui error: {err}");

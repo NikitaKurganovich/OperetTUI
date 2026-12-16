@@ -1,9 +1,9 @@
-//! Real filesystem implementation of core's [`ImportPathPort`].
+//! Native filesystem implementation of the TUI's [`ImportPathPort`].
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use operettui_core::ports::ImportPathPort;
+use crate::ports::ImportPathPort;
 
 /// `ImportPathPort` backed by the local filesystem and the user's home directory.
 #[derive(Debug, Default)]

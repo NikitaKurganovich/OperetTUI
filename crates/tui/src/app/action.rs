@@ -1,8 +1,8 @@
-use crate::domain::{
+use operettui_core::domain::{
     ActionOutcome, ConfigId, ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session,
     SessionAction, SessionId, SessionStats,
 };
-use crate::error::Result;
+use operettui_core::error::Result;
 
 /// Commands emitted by [`crate::app::App`] for asynchronous execution by the runner.
 #[derive(Debug, Clone, PartialEq, Eq)]

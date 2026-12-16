@@ -53,6 +53,7 @@ Panel {
 
   readonly property string heroMeta: {
     if (!vpn.installed) return strings.t("bar.notInstalled")
+    if (!vpn.sessionsAvailable && !vpn.busy) return strings.t("panel.statusUnavailable")
     if (vpn.connectedCount > 0) {
       var first = vpn.sessions[0]
       var dev = first && first.device ? " · " + first.device : ""
@@ -172,7 +173,7 @@ Panel {
     if (focusSection === "profiles") {
       var cfg = selectedProfile()
       if (cfg && cfg.valid) {
-        vpn.connectProfile(cfg.path || cfg.name, strings.t("panel.connectingAction").arg(cfg.name))
+        vpn.connectProfile(cfg.path, strings.t("panel.connectingAction").arg(cfg.name))
       }
     }
   }
@@ -211,7 +212,7 @@ Panel {
   }
 
   function startImportFlow() {
-    if (!vpn.capabilities.importConfig || vpn.busy || vpn.pickerRunning) return
+    if (!vpn.configsAvailable || !vpn.capabilities.importConfig || vpn.busy || vpn.pickerRunning) return
     if (importFormOpen) {
       closeImportForm()
       return
@@ -367,7 +368,8 @@ Panel {
       onDeleteRequested: {
         if (root.focusSection === "profiles") {
           var cfg = root.selectedProfile()
-          if (cfg && !root.isProfileActive(cfg) && vpn.capabilities.removeConfig && !vpn.busy) {
+          if (cfg && !root.isProfileActive(cfg) && vpn.configsAvailable && vpn.sessionsAvailable
+              && vpn.capabilities.removeConfig && !vpn.busy) {
             root.pendingRemoveProfile = cfg
           }
           return
@@ -375,7 +377,7 @@ Panel {
         var ses = root.selectedSession()
         if (ses) {
           vpn.disconnectSession(
-            ses.path || ses.configName,
+            ses.path,
             strings.t("panel.disconnectingAction").arg(ses.configName)
           )
         }
@@ -389,7 +391,7 @@ Panel {
           var rs = root.selectedSession()
           if (rs && vpn.capabilities.restart) {
             vpn.restartSession(
-              rs.path || rs.configName,
+              rs.path,
               strings.t("panel.restartingAction").arg(rs.configName)
             )
           }
@@ -406,7 +408,7 @@ Panel {
           var ds = root.selectedSession()
           if (ds) {
             vpn.disconnectSession(
-              ds.path || ds.configName,
+              ds.path,
               strings.t("panel.disconnectingAction").arg(ds.configName)
             )
           }
@@ -598,7 +600,7 @@ Panel {
                 foreground: root.foreground
                 fontFamily: root.fontFamily
                 bordered: true
-                enabled: !vpn.busy && !vpn.pickerRunning
+                enabled: vpn.configsAvailable && !vpn.busy && !vpn.pickerRunning
                 onClicked: root.startImportFlow()
               }
             }
@@ -771,7 +773,7 @@ Panel {
           root.pendingRemoveProfile = null
           if (target) {
             vpn.removeConfig(
-              target.path || target.name,
+              target.path,
               strings.t("panel.removingAction").arg(target.name)
             )
           }
@@ -807,7 +809,7 @@ Panel {
         root.sessionIndex = sRow.rowIndex
       }
       onClicked: {
-        if (sRow.session && vpn.capabilities.pauseResume && !vpn.busy) {
+        if (sRow.session && vpn.sessionsAvailable && vpn.capabilities.pauseResume && !vpn.busy) {
           vpn.toggleSessionPause(
             sRow.session,
             strings.t("panel.pausingAction").arg(sRow.session.configName),
@@ -900,7 +902,7 @@ Panel {
           tooltipText: sRow.isPaused ? strings.t("panel.resumeTooltip") : strings.t("panel.pauseTooltip")
           foreground: root.foreground
           fontFamily: root.fontFamily
-          enabled: !vpn.busy
+          enabled: vpn.sessionsAvailable && !vpn.busy
           onClicked: {
             if (!sRow.session) return
             vpn.toggleSessionPause(
@@ -917,11 +919,11 @@ Panel {
           tooltipText: strings.t("panel.restartTooltip")
           foreground: root.foreground
           fontFamily: root.fontFamily
-          enabled: !vpn.busy
+          enabled: vpn.sessionsAvailable && !vpn.busy
           onClicked: {
             if (!sRow.session) return
             vpn.restartSession(
-              sRow.session.path || sRow.session.configName,
+              sRow.session.path,
               strings.t("panel.restartingAction").arg(sRow.session.configName)
             )
           }
@@ -933,11 +935,11 @@ Panel {
           foreground: root.foreground
           hoverColor: root.urgent
           fontFamily: root.fontFamily
-          enabled: !vpn.busy
+          enabled: vpn.sessionsAvailable && !vpn.busy
           onClicked: {
             if (!sRow.session) return
             vpn.disconnectSession(
-              sRow.session.path || sRow.session.configName,
+              sRow.session.path,
               strings.t("panel.disconnectingAction").arg(sRow.session.configName)
             )
           }
@@ -965,8 +967,8 @@ Panel {
     MouseArea {
       anchors.fill: parent
       hoverEnabled: true
-      cursorShape: pRow.isValid && !vpn.busy ? Qt.PointingHandCursor : Qt.ArrowCursor
-      enabled: !vpn.busy
+      cursorShape: pRow.isValid && vpn.configsAvailable && !vpn.busy ? Qt.PointingHandCursor : Qt.ArrowCursor
+      enabled: vpn.configsAvailable && !vpn.busy
       onEntered: {
         root.cursorActive = true
         root.focusSection = "profiles"
@@ -975,7 +977,7 @@ Panel {
       onClicked: {
         if (pRow.profile && pRow.isValid) {
           vpn.connectProfile(
-            pRow.profile.path || pRow.profile.name,
+            pRow.profile.path,
             strings.t("panel.connectingAction").arg(pRow.profile.name)
           )
         }
@@ -1072,7 +1074,7 @@ Panel {
         foreground: root.foreground
         hoverColor: root.urgent
         fontFamily: root.fontFamily
-        enabled: !vpn.busy
+        enabled: vpn.configsAvailable && vpn.sessionsAvailable && !vpn.busy
         onClicked: {
           if (pRow.profile) {
             root.pendingRemoveProfile = pRow.profile

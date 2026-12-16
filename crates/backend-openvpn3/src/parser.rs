@@ -529,6 +529,38 @@ Connected to: tcp:10.0.0.1:443
     }
 
     #[test]
+    fn preserves_additional_session_stats_values() {
+        let stats = parse_session_stats_json(
+            r#"{
+                "BYTES_IN": 4096,
+                "EXTRA_DECIMAL": 1.2345678901234567890123456789,
+                "EXTRA_LARGE_INT": 9007199254740993,
+                "EXTRA_NESTED": {"attempts": [1, null, false]},
+                "EXTRA_NULL": null
+            }"#,
+        )
+        .expect("additional stats parse");
+
+        assert_eq!(stats.bytes_in, 4096);
+        assert_eq!(
+            stats.extra.get("EXTRA_DECIMAL").map(String::as_str),
+            Some("1.2345678901234567890123456789")
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_LARGE_INT").map(String::as_str),
+            Some("9007199254740993")
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_NESTED").map(String::as_str),
+            Some(r#"{"attempts":[1,null,false]}"#)
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_NULL").map(String::as_str),
+            Some("null")
+        );
+    }
+
+    #[test]
     fn classifies_log_lines_and_version_output() {
         assert_eq!(
             parse_log_line("2026-12-05 [STATUS] Connected").level,

@@ -939,12 +939,24 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "futures",
+ "operettui-backend-openvpn3",
  "operettui-cli",
  "operettui-core",
- "operettui-platform-linux",
- "operettui-terminal",
- "ratatui",
+ "operettui-tui",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "operettui-backend-openvpn3"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "operettui-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -954,7 +966,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
- "futures",
  "operettui-core",
  "serde",
  "serde_json",
@@ -972,21 +983,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "operettui-platform-linux"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "clap",
- "futures",
- "operettui-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "operettui-terminal"
+name = "operettui-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",

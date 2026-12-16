@@ -41,11 +41,18 @@ function toSafeNumber(value) {
   return n
 }
 
+// IDs travel between the CLI and argv unchanged. Display strings are sanitized separately.
+function opaqueId(value) {
+  if (typeof value !== "string" || value.trim() === "" || value.charAt(0) === "-") return ""
+  if (/[\u0000-\u001F\u007F]/.test(value)) return ""
+  return value
+}
+
 function normalizeConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
-  var path = clampString(raw.path, 256)
-  var name = clampString(raw.name, 128) || path
-  if (!path && !name) return null
+  var path = opaqueId(raw.path)
+  if (!path) return null
+  var name = clampString(raw.name, 128) || clampString(path, 128)
   return {
     path: path,
     name: name,
@@ -60,9 +67,9 @@ function normalizeConfig(raw) {
 
 function normalizeSession(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
-  var path = clampString(raw.path, 256)
-  var configName = clampString(raw.config_name, 128) || path
-  if (!path && !configName) return null
+  var path = opaqueId(raw.path)
+  if (!path) return null
+  var configName = clampString(raw.config_name, 128) || clampString(path, 128)
   return {
     path: path,
     configName: configName,
@@ -184,25 +191,11 @@ function buildImportArgs(filePath, name, persistent) {
 }
 
 function buildRemoveArgs(configTarget) {
-  if (typeof configTarget !== "string") {
-    return { ok: false, error: "Profile target is required" }
-  }
-  if (/[\u0000-\u001F\u007F]/.test(configTarget)) {
-    return { ok: false, error: "Profile target contains invalid control characters" }
-  }
-  var trimmed = configTarget.trim()
-  if (trimmed.length === 0) {
-    return { ok: false, error: "Profile target is required" }
-  }
-  if (trimmed.length > 256) {
-    return { ok: false, error: "Profile target exceeds maximum length" }
-  }
-  if (trimmed.charAt(0) === "-") {
-    return { ok: false, error: "Profile target must not start with '-'" }
-  }
+  var id = opaqueId(configTarget)
+  if (!id) return { ok: false, error: "Invalid profile target" }
   return {
     ok: true,
-    args: ["config", "remove", trimmed, "--json"]
+    args: ["config", "remove", id, "--json"]
   }
 }
 
@@ -245,11 +238,11 @@ function parseStatusPayload(raw) {
     }
   }
 
-  var stats = {}
+  var stats = Object.create(null)
   if (parsed.stats && typeof parsed.stats === "object" && !Array.isArray(parsed.stats)) {
     var statKeys = Object.keys(parsed.stats)
     for (var k = 0; k < statKeys.length && k < MAX_ITEMS; k++) {
-      var key = clampString(statKeys[k], 256)
+      var key = opaqueId(statKeys[k])
       if (!key) continue
       var st = normalizeStats(parsed.stats[statKeys[k]])
       if (st) stats[key] = st
@@ -263,9 +256,19 @@ function parseStatusPayload(raw) {
     if (errStr) errors.push(errStr)
   }
 
+  // Legacy CLI builds only report a flat error list. Treat an error there
+  // conservatively because it cannot identify which inventory read failed.
+  var observations = parsed.observations
+  var configsAvailable = Array.isArray(parsed.configs) && configs.length === rawConfigs.length
+    && (observations ? observations.configs_available === true : rawErrors.length === 0)
+  var sessionsAvailable = Array.isArray(parsed.sessions) && sessions.length === rawSessions.length
+    && (observations ? observations.sessions_available === true : rawErrors.length === 0)
+
   return {
     ok: true,
     data: {
+      configsAvailable: configsAvailable,
+      sessionsAvailable: sessionsAvailable,
       version: clampString(parsed.version, 128),
       backend: clampString(parsed.backend, 64),
       capabilities: normalizeCapabilities(parsed.capabilities),
@@ -301,15 +304,16 @@ function formatBytes(bytes, formatNumberFn) {
 }
 
 function pickQuickToggleAction(state) {
+  if (!state || state.configsAvailable === false || state.sessionsAvailable === false) return null
   var sessions = state && Array.isArray(state.sessions) ? state.sessions : []
   var configs = state && Array.isArray(state.configs) ? state.configs : []
 
   for (var i = 0; i < sessions.length; i++) {
     var s = sessions[i]
-    if (s.statusKind === "Connected" || s.statusKind === "Connecting" || s.statusKind === "AuthRequired") {
+    if (opaqueId(s.path) && (s.statusKind === "Connected" || s.statusKind === "Connecting" || s.statusKind === "AuthRequired")) {
       return {
         kind: "disconnect",
-        target: s.path || s.configName,
+        target: s.path,
         label: s.configName
       }
     }
@@ -318,9 +322,10 @@ function pickQuickToggleAction(state) {
   for (var j = 0; j < sessions.length; j++) {
     var p = sessions[j]
     if (p.statusKind === "Paused") {
+      if (!opaqueId(p.path) || (state.capabilities && !state.capabilities.pauseResume)) return null
       return {
         kind: "resume",
-        target: p.path || p.configName,
+        target: p.path,
         label: p.configName
       }
     }
@@ -329,7 +334,7 @@ function pickQuickToggleAction(state) {
   var best = null
   for (var k = 0; k < configs.length; k++) {
     var c = configs[k]
-    if (c.valid === false) continue
+    if (!opaqueId(c.path) || c.valid === false) continue
     if (!best || toSafeNumber(c.lastUsedTstamp) > toSafeNumber(best.lastUsedTstamp)) {
       best = c
     }
@@ -338,7 +343,7 @@ function pickQuickToggleAction(state) {
   if (best) {
     return {
       kind: "connect",
-      target: best.path || best.name,
+      target: best.path,
       label: best.name
     }
   }

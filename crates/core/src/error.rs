@@ -22,6 +22,18 @@ pub enum Error {
     #[error("failed to parse {context}: {message}")]
     Parse { context: String, message: String },
 
+    /// No configuration or session matched the requested target.
+    #[error("{kind} not found: `{target}`")]
+    TargetNotFound { kind: &'static str, target: String },
+
+    /// A configuration or session alias matched more than one candidate.
+    #[error("ambiguous {kind} `{target}` matched {matches} items; pass the full ID")]
+    AmbiguousTarget {
+        kind: &'static str,
+        target: String,
+        matches: usize,
+    },
+
     /// User-provided input, path, or argument failed validation.
     #[error("{0}")]
     InvalidInput(String),

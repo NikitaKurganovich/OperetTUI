@@ -3,7 +3,10 @@
 //! These types own the `OpenVPN` JSON field names; they map into neutral core
 //! domain models at the adapter seam.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
+use serde_json::Value;
 
 use operettui_core::domain::{ConfigAcl, SessionStats};
 
@@ -59,9 +62,6 @@ const fn default_true() -> bool {
 }
 
 /// Raw per-session stats from `openvpn3 session-stats --json` (uppercase fields).
-///
-/// Only the supported metrics are retained; unknown fields are ignored here
-/// rather than round-tripped through core.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RawSessionStats {
     #[serde(rename = "BYTES_IN", default)]
@@ -84,6 +84,8 @@ pub(crate) struct RawSessionStats {
     keepalive_timeout: u64,
     #[serde(rename = "N_RECONNECT", default)]
     n_reconnect: u64,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 impl From<RawSessionStats> for SessionStats {
@@ -99,6 +101,11 @@ impl From<RawSessionStats> for SessionStats {
             tun_packets_out: raw.tun_packets_out,
             keepalive_timeout: raw.keepalive_timeout,
             n_reconnect: raw.n_reconnect,
+            extra: raw
+                .extra
+                .into_iter()
+                .map(|(key, value)| (key, value.to_string()))
+                .collect(),
         }
     }
 }

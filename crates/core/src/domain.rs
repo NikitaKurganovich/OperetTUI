@@ -110,20 +110,6 @@ impl SessionStatusKind {
             Self::Unknown => "UNKNOWN",
         }
     }
-
-    /// Compact status indicator glyph.
-    #[must_use]
-    pub const fn glyph(self) -> &'static str {
-        match self {
-            Self::Connected => "●",
-            Self::Paused => "◐",
-            Self::Connecting => "◌",
-            Self::AuthRequired => "▲",
-            Self::Disconnected => "○",
-            Self::Error => "✖",
-            Self::Unknown => "?",
-        }
-    }
 }
 
 /// A live VPN session known to the backend.
@@ -140,11 +126,11 @@ pub struct Session {
     pub status_kind: SessionStatusKind,
 }
 
-/// Per-session traffic and health statistics (supported metrics only).
+/// Per-session traffic and health statistics.
 ///
-/// Unknown backend-specific fields are intentionally not retained in core;
-/// if a future consumer needs them, enrich the CLI DTO in an adapter rather
-/// than reintroducing untyped JSON here.
+/// Additional backend-specific metrics are retained as raw JSON values so an
+/// output adapter can pass them through without coercion or a core JSON
+/// dependency.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionStats {
     pub bytes_in: u64,
@@ -157,6 +143,7 @@ pub struct SessionStats {
     pub tun_packets_out: u64,
     pub keepalive_timeout: u64,
     pub n_reconnect: u64,
+    pub extra: BTreeMap<String, String>,
 }
 
 /// Session lifecycle operations.
@@ -178,12 +165,6 @@ impl SessionAction {
             Self::Restart => "restart",
             Self::Disconnect => "disconnect",
         }
-    }
-
-    /// Returns whether this action should prompt for user confirmation before running.
-    #[must_use]
-    pub const fn requires_confirmation(self) -> bool {
-        matches!(self, Self::Restart | Self::Disconnect)
     }
 }
 
@@ -239,6 +220,16 @@ pub struct BackendCapabilities {
 }
 
 impl BackendCapabilities {
+    /// Availability of a session operation for this backend.
+    #[must_use]
+    pub const fn supports_session_action(self, action: SessionAction) -> bool {
+        match action {
+            SessionAction::Pause | SessionAction::Resume => self.pause_resume,
+            SessionAction::Restart => self.restart,
+            SessionAction::Disconnect => true,
+        }
+    }
+
     /// All capabilities supported (default for `App::new()` before a backend is attached).
     #[must_use]
     pub const fn permissive() -> Self {
@@ -253,23 +244,6 @@ impl BackendCapabilities {
             manage_config: true,
         }
     }
-}
-
-/// Aggregated status snapshot collected from a backend (domain form).
-///
-/// Serialization into the public `operettui status --json` shape is done by
-/// the CLI adapter's output DTOs.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StatusSnapshot {
-    pub version: Option<String>,
-    pub backend: String,
-    pub capabilities: BackendCapabilities,
-    pub configs: Vec<ConfigProfile>,
-    pub sessions: Vec<Session>,
-    pub stats: BTreeMap<SessionId, SessionStats>,
-    pub connected_count: usize,
-    pub paused_count: usize,
-    pub errors: Vec<String>,
 }
 
 /// A single log line received from a backend.

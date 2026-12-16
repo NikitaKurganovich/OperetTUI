@@ -6,14 +6,26 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
+use crate::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal, ToastLevel};
 use crate::ui::format::{format_bytes, format_count, format_rate};
 use crate::ui::theme;
-use operettui_core::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal, ToastLevel};
 use operettui_core::domain::SessionStatusKind;
 
 const MIN_TERMINAL_WIDTH: u16 = 40;
 const MIN_TERMINAL_HEIGHT: u16 = 10;
 const MIN_FULL_BODY_HEIGHT: u16 = 14;
+
+const fn status_glyph(status: SessionStatusKind) -> &'static str {
+    match status {
+        SessionStatusKind::Connected => "●",
+        SessionStatusKind::Paused => "◐",
+        SessionStatusKind::Connecting => "◌",
+        SessionStatusKind::AuthRequired => "▲",
+        SessionStatusKind::Disconnected => "○",
+        SessionStatusKind::Error => "✖",
+        SessionStatusKind::Unknown => "?",
+    }
+}
 
 /// Renders the entire `OperetTUI` interface into the current terminal frame.
 pub fn render(frame: &mut Frame<'_>, app: &App) {
@@ -289,7 +301,10 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .map(|session| {
             let status_style = theme::status_style(session.status_kind);
             let mut line1 = vec![
-                Span::styled(format!("{} ", session.status_kind.glyph()), status_style),
+                Span::styled(
+                    format!("{} ", status_glyph(session.status_kind)),
+                    status_style,
+                ),
                 Span::styled(
                     session.config_name.clone(),
                     theme::VALUE.add_modifier(Modifier::BOLD),
@@ -641,7 +656,7 @@ fn render_import_modal(
     frame: &mut Frame<'_>,
     area: Rect,
     modal: &ImportModal,
-    paths: &dyn operettui_core::ports::ImportPathPort,
+    paths: &dyn crate::ports::ImportPathPort,
 ) {
     let popup = centered_rect(70, 15, area);
     frame.render_widget(Clear, popup);

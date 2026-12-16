@@ -1,8 +1,7 @@
-//! Core ports for host filesystem operations used by application logic.
+//! Filesystem interface for the TUI import flow.
 //!
 //! Import-modal path resolution/completion/validation goes through this port
-//! so core never touches the filesystem, process environment, or native path
-//! syntax directly. The terminal adapter provides the real implementation.
+//! so the TUI state machine stays independent of native path handling.
 
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};

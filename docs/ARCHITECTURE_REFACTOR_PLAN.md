@@ -2,7 +2,14 @@
 
 **Status:** Phases 1–4 and the applicable Phase 6 cleanup are implemented. Phase 5 (TOML navigation and hot reload) is intentionally deferred; fixed keybindings remain active.
 
-**Next architectural step:** See [CLI-First Multi-Version Architecture Plan](CLI_FIRST_ARCHITECTURE_PLAN.md) for the follow-on plan to move TUI state (`app/`, `input.rs`, `ports.rs`) out of `crates/core`, organize backend adapters by OpenVPN implementation (`backend-openvpn3`, `backend-openvpn2`), add persistent backend/binary pointer configuration and multi-version CLI support, and layer both Omarchy Shell and the TUI cleanly on top.
+**Historical design.** The CLI-first review supersedes the workspace layout,
+placement of `App`, and platform-based adapter taxonomy in this document.
+TUI state and its import-path interface now live in `crates/tui`.
+`crates/backend-openvpn3` identifies the implemented backend family, and both
+clients execute through the shared core `VpnService`. Use
+[the CLI-first plan](CLI_FIRST_ARCHITECTURE_PLAN.md) for current architecture,
+backend selection contracts, and delivery order. The navigation design here
+remains deferred TUI work and does not expand the VPN core.
 
 **Date:** 2026-12-10
 

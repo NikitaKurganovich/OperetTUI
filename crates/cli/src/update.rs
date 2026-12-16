@@ -216,8 +216,8 @@ pub async fn check_for_update(git_bin: &Path, repo: &str, git_ref: &str) -> Resu
     } else if valid_ref.len() == 40 && is_hex_sha(valid_ref) {
         valid_ref.to_ascii_lowercase()
     } else {
-        return Err(Error::TargetNotFound {
-            kind: "remote ref".to_string(),
+        return Err(Error::UpdateTargetNotFound {
+            kind: "remote ref",
             target: format!("{valid_ref} in {repo_trimmed}"),
         });
     };
@@ -277,8 +277,8 @@ pub async fn execute_update(opts: UpdateOptions) -> Result<String> {
 
     let install_script = repo_dir.join("install.sh");
     if !install_script.is_file() {
-        return Err(Error::TargetNotFound {
-            kind: "installer script".to_string(),
+        return Err(Error::UpdateTargetNotFound {
+            kind: "installer script",
             target: install_script.display().to_string(),
         });
     }
@@ -569,6 +569,12 @@ fn serialize_json<T: Serialize>(value: &T) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_update_executable_is_identified_without_backend_wording() {
+        let error = map_spawn_err("git", std::io::Error::from(ErrorKind::NotFound));
+        assert_eq!(error.to_string(), "required executable not found: `git`");
+    }
 
     #[test]
     fn resolves_and_validates_repo_urls() {

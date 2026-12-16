@@ -1,6 +1,6 @@
 use ratatui::style::{Color, Modifier, Style};
 
-use operettui_core::app::ToastLevel;
+use crate::app::ToastLevel;
 use operettui_core::domain::{LogLevel, SessionStatusKind};
 
 pub const BORDER_FOCUSED: Style = Style::new().fg(Color::Cyan);

@@ -9,6 +9,7 @@
   "panel.connecting": "Connecting",
   "panel.authRequired": "Auth required",
   "panel.disconnected": "Disconnected",
+  "panel.statusUnavailable": "Session status unavailable",
   "panel.sessionsHeader": {
     "one": "%1 Active Session",
     "other": "%1 Active Sessions"

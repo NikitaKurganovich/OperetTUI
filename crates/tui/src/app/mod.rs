@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::input::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::key::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::action::{BackendCommand, BackendEvent};
-use crate::domain::{
+use crate::ports::{ImportPathPort, NullImportPaths};
+use operettui_core::domain::{
     BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest, LogEntry, LogLevel, Session,
     SessionAction, SessionId, SessionStats, SessionStatusKind,
 };
-use crate::ports::{ImportPathPort, NullImportPaths};
 
 pub mod action;
 
@@ -1156,7 +1156,7 @@ impl App {
     }
 
     fn prompt_confirm_action(&mut self, action: SessionAction) {
-        if action == SessionAction::Restart && !self.capabilities.restart {
+        if !self.capabilities.supports_session_action(action) {
             return;
         }
         if self.action_in_flight.is_some() {
@@ -1178,12 +1178,7 @@ impl App {
         config_name: String,
         action: SessionAction,
     ) -> Vec<BackendCommand> {
-        let supported = match action {
-            SessionAction::Pause | SessionAction::Resume => self.capabilities.pause_resume,
-            SessionAction::Restart => self.capabilities.restart,
-            SessionAction::Disconnect => true,
-        };
-        if !supported {
+        if !self.capabilities.supports_session_action(action) {
             return Vec::new();
         }
         if self.action_in_flight.is_some() {
@@ -1237,9 +1232,9 @@ impl App {
 
     fn apply_snapshot(
         &mut self,
-        configs_res: crate::error::Result<Vec<ConfigProfile>>,
-        sessions_res: crate::error::Result<Vec<Session>>,
-        stats_res: Option<(SessionId, crate::error::Result<SessionStats>)>,
+        configs_res: operettui_core::error::Result<Vec<ConfigProfile>>,
+        sessions_res: operettui_core::error::Result<Vec<Session>>,
+        stats_res: Option<(SessionId, operettui_core::error::Result<SessionStats>)>,
         now: Instant,
     ) -> Vec<BackendCommand> {
         self.refresh_in_flight = false;
@@ -1442,7 +1437,7 @@ fn capitalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ActionOutcome;
+    use operettui_core::domain::ActionOutcome;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1874,7 +1869,7 @@ mod tests {
         let now = Instant::now();
         let follow_up = app.apply_backend_event(
             BackendEvent::ConfigImported {
-                result: Ok(crate::domain::ImportedConfig {
+                result: Ok(operettui_core::domain::ImportedConfig {
                     id: ConfigId::new("/cfg/new"),
                     name: "OfficeUS".to_string(),
                 }),
@@ -2052,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn core_key_modifiers_compose_and_match() {
+    fn key_modifiers_compose_and_match() {
         let mods = KeyModifiers::CONTROL | KeyModifiers::ALT;
         assert!(mods.contains(KeyModifiers::CONTROL));
         assert!(mods.contains(KeyModifiers::ALT));
