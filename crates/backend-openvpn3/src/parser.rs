@@ -1,40 +1,41 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-
-use crate::error::{Error, Result};
-use crate::openvpn3::models::{
-    ConfigAcl, ConfigProfile, LogEntry, LogLevel, Session, SessionStats, SessionStatusKind,
+use operettui_core::domain::{
+    ConfigId, ConfigProfile, LogEntry, LogLevel, Session, SessionId, SessionStats,
+    SessionStatusKind,
 };
 
-#[derive(Debug, Deserialize)]
-struct RawConfigEntry {
-    #[serde(default)]
-    acl: Option<ConfigAcl>,
-    #[serde(default)]
-    dco: bool,
-    #[serde(default)]
-    imported: Option<String>,
-    #[serde(default)]
-    imported_tstamp: Option<u64>,
-    #[serde(default)]
-    lastused: Option<String>,
-    #[serde(default)]
-    lastused_tstamp: Option<u64>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    transfer_owner_session: bool,
-    #[serde(default)]
-    use_count: u64,
-    #[serde(default = "default_true")]
-    valid: bool,
-}
+use crate::dto::{RawConfigEntry, RawSessionStats};
+use operettui_core::error::{Error, Result};
 
-const fn default_true() -> bool {
-    true
+/// Classifies `OpenVPN` 3 status text into a normalized domain status.
+#[must_use]
+pub fn classify_status_text(status: &str) -> SessionStatusKind {
+    let lower = status.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return SessionStatusKind::Unknown;
+    }
+    // Check "disconnected" before "connected" since it contains the substring.
+    if lower.contains("disconnect") {
+        SessionStatusKind::Disconnected
+    } else if lower.contains("pause") || lower.contains("suspend") {
+        SessionStatusKind::Paused
+    } else if lower.contains("auth") || lower.contains("credential") || lower.contains("webauth") {
+        SessionStatusKind::AuthRequired
+    } else if lower.contains("error") || lower.contains("fail") || lower.contains("abort") {
+        SessionStatusKind::Error
+    } else if lower.contains("connecting")
+        || lower.contains("reconnect")
+        || lower.contains("initializ")
+        || lower.contains("wait")
+        || lower.contains("starting")
+    {
+        SessionStatusKind::Connecting
+    } else if lower.contains("connected") {
+        SessionStatusKind::Connected
+    } else {
+        SessionStatusKind::Unknown
+    }
 }
 
 fn normalize_optional_timestamp_str(value: Option<String>) -> Option<String> {
@@ -90,7 +91,7 @@ pub fn parse_configs_json(input: &str) -> Result<Vec<ConfigProfile>> {
             let imported_tstamp = raw.imported_tstamp.filter(|&ts| ts > 0);
 
             ConfigProfile {
-                path,
+                id: ConfigId::new(path),
                 name,
                 imported,
                 imported_tstamp,
@@ -101,7 +102,7 @@ pub fn parse_configs_json(input: &str) -> Result<Vec<ConfigProfile>> {
                 valid: raw.valid,
                 transfer_owner_session: raw.transfer_owner_session,
                 tags: raw.tags,
-                acl: raw.acl,
+                acl: raw.acl.map(Into::into),
             }
         })
         .collect();
@@ -110,7 +111,7 @@ pub fn parse_configs_json(input: &str) -> Result<Vec<ConfigProfile>> {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     Ok(profiles)
@@ -132,7 +133,7 @@ impl RawSessionBlock {
     fn into_session(self) -> Option<Session> {
         let path = self.path?;
         let status = self.status.unwrap_or_else(|| "Unknown".to_string());
-        let status_kind = SessionStatusKind::from_status_text(&status);
+        let status_kind = classify_status_text(&status);
         let config_name = self.config_name.unwrap_or_else(|| {
             path.rsplit('/')
                 .next()
@@ -142,7 +143,7 @@ impl RawSessionBlock {
         });
 
         Some(Session {
-            path,
+            id: SessionId::new(path.clone()),
             config_name,
             created: self.created,
             pid: self.pid,
@@ -245,7 +246,7 @@ pub fn parse_sessions_list(input: &str) -> Vec<Session> {
         a.config_name
             .to_lowercase()
             .cmp(&b.config_name.to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     sessions
@@ -261,10 +262,11 @@ pub fn parse_session_stats_json(input: &str) -> Result<SessionStats> {
         });
     }
 
-    serde_json::from_str(trimmed).map_err(|err| Error::Parse {
+    let raw: RawSessionStats = serde_json::from_str(trimmed).map_err(|err| Error::Parse {
         context: "session-stats JSON".to_string(),
         message: err.to_string(),
-    })
+    })?;
+    Ok(SessionStats::from(raw))
 }
 
 /// Wraps a raw log line from `openvpn3 log` with a classified [`LogLevel`].
@@ -405,7 +407,7 @@ Connected to: udp:142.11.255.34:1194
         assert_eq!(configs.len(), 1);
         let cfg = &configs[0];
         assert_eq!(
-            cfg.path,
+            cfg.id.as_str(),
             "/net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d"
         );
         assert_eq!(cfg.name, "RackNerd");
@@ -458,7 +460,7 @@ Connected to: udp:142.11.255.34:1194
         assert_eq!(sessions.len(), 1);
         let s = &sessions[0];
         assert_eq!(
-            s.path,
+            s.id.as_str(),
             "/net/openvpn/v3/sessions/97bb5d82s8f33s4d1as878as6ca97920cc73"
         );
         assert_eq!(s.created.as_deref(), Some("2026-12-04 14:49:59"));
@@ -524,6 +526,38 @@ Connected to: tcp:10.0.0.1:443
         assert_eq!(stats.tun_packets_out, 2_337_983);
         assert_eq!(stats.keepalive_timeout, 2);
         assert_eq!(stats.n_reconnect, 2);
+    }
+
+    #[test]
+    fn preserves_additional_session_stats_values() {
+        let stats = parse_session_stats_json(
+            r#"{
+                "BYTES_IN": 4096,
+                "EXTRA_DECIMAL": 1.2345678901234567890123456789,
+                "EXTRA_LARGE_INT": 9007199254740993,
+                "EXTRA_NESTED": {"attempts": [1, null, false]},
+                "EXTRA_NULL": null
+            }"#,
+        )
+        .expect("additional stats parse");
+
+        assert_eq!(stats.bytes_in, 4096);
+        assert_eq!(
+            stats.extra.get("EXTRA_DECIMAL").map(String::as_str),
+            Some("1.2345678901234567890123456789")
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_LARGE_INT").map(String::as_str),
+            Some("9007199254740993")
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_NESTED").map(String::as_str),
+            Some(r#"{"attempts":[1,null,false]}"#)
+        );
+        assert_eq!(
+            stats.extra.get("EXTRA_NULL").map(String::as_str),
+            Some("null")
+        );
     }
 
     #[test]

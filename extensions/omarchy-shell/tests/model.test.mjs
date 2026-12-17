@@ -99,7 +99,50 @@ test("parseStatusPayload clamps long strings and caps collections", () => {
   );
   assert.equal(res.ok, true);
   assert.equal(res.data.configs.length, Model.MAX_ITEMS);
+  assert.equal(res.data.configsAvailable, false);
   assert.ok(res.data.configs[0].name.length <= 128);
+});
+
+test("status separates a failed inventory read from an empty inventory", () => {
+  const partial = Model.parseStatusPayload(JSON.stringify({
+    configs: [{ path: "config:valid", name: "Work" }],
+    sessions: [],
+    errors: ["sessions unavailable"],
+    observations: { configs_available: true, sessions_available: false },
+  })).data;
+  assert.equal(partial.configsAvailable, true);
+  assert.equal(partial.sessionsAvailable, false);
+  assert.equal(Model.pickQuickToggleAction(partial), null);
+
+  const legacy = Model.parseStatusPayload(JSON.stringify({
+    configs: [{ path: "config:valid", name: "Work" }],
+    sessions: [],
+    errors: ["sessions unavailable"],
+  })).data;
+  assert.equal(Model.pickQuickToggleAction(legacy), null);
+
+  const emptySessions = Model.parseStatusPayload(JSON.stringify({
+    configs: [{ path: "config:valid", name: "Work" }],
+    sessions: [],
+    errors: [],
+  })).data;
+  assert.equal(emptySessions.sessionsAvailable, true);
+  assert.equal(Model.pickQuickToggleAction(emptySessions).target, "config:valid");
+});
+
+test("opaque IDs remain unchanged across status, stats keys, and action argv", () => {
+  const id = "config:" + "x".repeat(280) + "  suffix ";
+  const sessionId = "session:  suffix ";
+  const data = Model.parseStatusPayload(JSON.stringify({
+    configs: [{ path: id, name: "Display" }],
+    sessions: [{ path: sessionId, config_name: "Display", status_kind: "Connected" }],
+    stats: { [sessionId]: { BYTES_IN: 42 } },
+  })).data;
+  assert.equal(data.configs[0].path, id);
+  assert.equal(data.sessions[0].path, sessionId);
+  assert.equal(data.stats[sessionId].bytesIn, 42);
+  assert.equal(Model.buildRemoveArgs(id).args[2], id);
+  assert.equal(Model.pickQuickToggleAction(data).target, sessionId);
 });
 
 test("neutralizeMarkup and summarizeTooltip neutralize markup-shaped input", () => {
@@ -153,6 +196,11 @@ test("pickQuickToggleAction prioritizes connected -> paused -> MRU valid profile
   });
   assert.equal(paused.kind, "resume");
   assert.equal(paused.target, "/s/2");
+  assert.equal(Model.pickQuickToggleAction({
+    capabilities: { pauseResume: false },
+    sessions: [{ path: "/s/2", configName: "Home", statusKind: "Paused" }],
+    configs: [{ path: "/c/2", name: "Home", valid: true }],
+  }), null);
 
   const connectMru = Model.pickQuickToggleAction({
     sessions: [],

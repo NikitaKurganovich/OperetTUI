@@ -6,10 +6,11 @@ This document captures the architectural decisions and milestone roadmap for **O
 
 1. **Prioritize Omarchy Shell integration first**, powered by a headless `operettui` CLI bridge (`status --json`, `connect`, `disconnect`, `pause`, `resume`, `restart`) so QML/JS avoids duplicating `openvpn3` parsing logic.
 2. **Single-repository packaging**: Root `manifest.json` declares `"entryPoints": { "barWidget": "extensions/omarchy-shell/Panel.qml" }` without symlinks, allowing both direct installation via `omarchy plugin add <git-url> --enable` and local developer installation via `extensions/omarchy-shell/install.sh`.
-3. **Cross-platform support with fallback**:
-   - **Linux**: `openvpn3` CLI (`CliBackend`, `openvpn3-linux`), full lifecycle + live stats + streaming logs.
-   - **macOS & Windows (Primary)**: **OpenVPN Connect v3** (`OpenVPNConnect.exe` / `OpenVPN Connect`) via `--list-profiles`, `--connect-shortcut`, `--disconnect-shortcut`, OS tunnel checks, and async log-file tailing.
-   - **macOS & Windows (Fallback)**: **OpenVPN Community** (`openvpn` / `openvpn.exe` via `--management` TCP/Unix socket) for headless profiles, real-time `state`/`bytecount`/`log` streaming, and full lifecycle control — plus optional Windows `ovpnconnector.exe` service mode.
+3. **Backend support grows through verified adapters.** OpenVPN 3 Linux is
+   the current production backend. OpenVPN Community needs a runtime ownership
+   proof, and OpenVPN Connect needs platform-specific automation validation.
+   The [CLI-first plan](CLI_FIRST_ARCHITECTURE_PLAN.md) defines acceptance
+   criteria before either is offered as a configurable backend.
 
 ---
 
@@ -89,57 +90,52 @@ Add global Hyprland shortcut support for the Omarchy Shell extension (`io.github
 
 ---
 
-## Phase B: Cross-Platform Core, macOS & Windows Backends (Next)
+## Architecture foundation in PR #4
 
-### Milestone B1 — Cross-Platform Compilation & 3-OS CI Matrix
-1. **Fix non-Unix signal handling in `src/app/runner.rs`**:
-   - Add `#[cfg(not(unix))] let mut sigterm = ();` alongside the existing `#[cfg(unix)]` branch so Windows builds compile without errors.
-2. **Suppress Windows subprocess console flashes**:
-   - Apply `Command::creation_flags(0x0800_0000)` (`CREATE_NO_WINDOW`) under `#[cfg(windows)]` when spawning background CLI commands.
-3. **Portable integration tests**:
-   - Replace Unix-only `PermissionsExt` + `/bin/sh` mock scripts in `tests/cli_integration.rs` with cross-platform test doubles (`#[cfg(unix)]` `.sh` / `#[cfg(windows)]` `.cmd` or a compiled mock binary).
-4. **3-OS GitHub Actions Matrix**:
-   - Expand `.github/workflows/ci.yml` to build, `clippy`, and `test` on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+The workspace keeps one root `operettui` executable.
 
-### Milestone B2 — Backend Selection, Discovery & Capability Adaptation
-1. Add `--backend <auto|openvpn3-linux|openvpn-connect|openvpn-community>` to `Cli`:
-   - `auto`: Linux → `openvpn3-linux`; macOS/Windows → `openvpn-connect` (falling back to `openvpn-community` if Connect is absent and `openvpn` is found).
-2. Add platform-aware default binary resolution when `--openvpn3-bin` is omitted:
-   - **Linux**: `openvpn3` on `PATH`
-   - **macOS**: `/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect` and `/Applications/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect`
-   - **Windows**: `%ProgramFiles%\OpenVPN Connect\OpenVPNConnect.exe` (and `%ProgramFiles(x86)%` fallback)
-3. Update `App` and Ratatui widgets (`src/app/mod.rs`, `src/ui/widgets.rs`) to inspect `BackendCapabilities`:
-   - Disable/hide `p` (pause/resume) and `R` (restart) when unsupported (`capabilities.pause_resume == false` / `capabilities.restart == false`).
-   - Display clear unavailable notices when per-session stats or multi-session views are not provided by the active backend.
+- `operettui-core` owns VPN models, the `VpnBackend` interface, and
+  `VpnService` for shared operations, capability enforcement, target lookup,
+  and independent status observations.
+- `operettui-backend-openvpn3` implements the OpenVPN 3 Linux process and
+  parser behavior.
+- `operettui-cli` owns Clap commands, presentation, external JSON DTOs, and
+  update operations.
+- `operettui-tui` owns all TUI state, input, filesystem completion, rendering,
+  and runtime behavior. The default-enabled `tui` Cargo feature includes it.
 
-### Milestone B3 — Primary macOS & Windows Backend: OpenVPN Connect v3
-Create `src/openvpn3/connect_backend.rs`, `src/openvpn3/connect_parser.rs`, and `src/openvpn3/log_tailer.rs`:
-- **`list_configs()`**: Execute `<OpenVPN Connect> --list-profiles`, parse JSON (`id`, `name`, `host`, `type`, `username`, `serverOverride`) into `ConfigProfile`.
-- **`import_config()` / `remove_config()` (Milestone A3 cross-platform)**: Map `import_config` to `--import-profile=<path> --name=<name>` (`import_config: true`, `remove_config: false` since Connect CLI does not expose profile removal).
-- **`start_session(profile_id)` / `manage_session(_, Disconnect)`**: Invoke `--connect-shortcut=<id>` (with `--minimize`) and `--disconnect-shortcut`.
-- **`list_sessions()`**: Derive active session status from recent OpenVPN Connect log state lines (`CONNECTED`, `DISCONNECTED`, `RECONNECTING`, `AUTH_FAILED`) cross-checked with OS tunnel interfaces (`utun*` on macOS, Wintun/TAP/DCO adapters on Windows).
-- **`stream_logs()`**: Cross-platform async `tokio::fs` tailer watching `~/Library/Application Support/OpenVPN Connect/log/` (macOS) or `%APPDATA%\OpenVPN Connect\log\` (Windows), handling rotation and truncation.
-- **Optional Windows service mode**: Support `ovpnconnector.exe` (`install`, `start`, `stop`, `set-config`) for elevated headless Windows deployments.
+The Omarchy plugin remains a CLI client. It preserves opaque identifiers and
+uses inventory availability when deciding whether actions are safe to offer.
+Rust builds and tests run on Linux, macOS and Windows. Actual VPN behavior is
+currently supported through OpenVPN 3 Linux.
 
-### Milestone B4 — Fallback macOS & Windows Backend: OpenVPN Community (`--management`)
-Create `src/openvpn3/community_backend.rs`:
-- Discover `.ovpn` profiles in a configured profile directory (e.g., `~/.config/operettui/profiles` or `%USERPROFILE%\OpenVPN\config`) and spawn `openvpn`/`openvpn.exe` with `--management <addr> <port>` (or Unix socket on macOS) and `--management-hold` / `--management-query-passwords`.
-- **Profile management (Milestone A3 cross-platform)**: `import_config` validates and copies `.ovpn` profiles into the managed directory with restricted permissions (`import_config: true`, `remove_config: true`).
-- Speak the OpenVPN management protocol over TCP/Unix stream to support:
-  - Real-time `state` polling (`CONNECTED`, `RECONNECTING`, `AUTH`, `EXITING`)
-  - Live `bytecount <n>` throughput updates (feeding `SessionStats`)
-  - Real-time `log on` streaming into `LogStream`
-  - Clean `signal SIGTERM` / `SIGHUP` disconnect & restart lifecycle control
+## Next delivery steps
 
-### Milestone B5 — Cross-Platform OpenVPN Installation Scripts & Distribution
-Create companion dependency setup scripts `scripts/install-openvpn.sh` (Linux & macOS) and `scripts/install-openvpn.ps1` (Windows), integrate them with `./install.sh --install-deps`, and ship prebuilt release archives so end users do not need a Rust toolchain or heavy GUI OpenVPN bundles:
-- **Prefer CLI-Only / Headless OpenVPN Installations Where Supported**:
-  - **Linux**: Detect package manager (`pacman`, `apt`, `dnf`, `zypper`) and install the headless `openvpn3` / `openvpn3-linux` CLI + D-Bus service packages from official OpenVPN 3 repositories without desktop NetworkManager GUI plugins, then verify `openvpn3 version` and `net.openvpn.v3.*` D-Bus readiness.
-  - **macOS (`darwin`)**: Prefer CLI-only **Homebrew `openvpn`** (`brew install openvpn`, consumed by Milestone B4 `community_backend.rs`) across Apple Silicon (`/opt/homebrew/opt/openvpn/sbin/openvpn`) and Intel (`/usr/local/opt/openvpn/sbin/openvpn`), avoiding the GUI **OpenVPN Connect** `.dmg` bundle (`--cask openvpn-connect`) unless explicitly requested via `--connect` for Milestone B3 CLI features.
-  - **Windows (`windows`)**: Prefer quiet CLI/service installation via `winget`, `choco`, or MSI properties:
-    - **Community CLI + Service (default)**: Install `OpenVPNTechnologies.OpenVPN` silently with `ADDLOCAL` excluding `OpenVPN.GUI`, keeping `openvpn.exe`, `openvpnserv2.exe`, and `Wintun`/`TAP` drivers only.
-    - **OpenVPN Connect v3 (optional `--connect`)**: Silent install of `OpenVPNTechnologies.OpenVPNConnect` exposing `OpenVPNConnect.exe` CLI and `ovpnconnector.exe` service without requiring interactive GUI onboarding.
-- **Prebuilt Release Binaries for `install.sh` / PowerShell Installer**:
-  - Publish tagged GitHub Release archives (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) so remote installers can download verified prebuilt binaries first and fall back to `cargo build --release` when building from source.
-- **Verification**:
-  - Add `--dry-run` mode on `scripts/install-openvpn.sh` and `scripts/install-openvpn.ps1`, CI shell/PowerShell linting, and post-install `operettui` backend discovery checks.
+The [CLI-first architecture plan](CLI_FIRST_ARCHITECTURE_PLAN.md) is the current
+source for architecture and rollout order.
+
+1. Implement one active backend in OperetTUI config and a built-in command
+   that updates that file. All clients use the configured backend. Test
+   selection-scoped machine actions with IDs that collide before enabling
+   switching in Omarchy.
+2. Verify additional OpenVPN 3 CLI/service versions with real fixtures. Add
+   finite read commands and define live-log JSON behavior.
+3. Prove OpenVPN Community lifecycle ownership and concurrent logs/control,
+   authentication, profile references, and privilege requirements. Then add a
+   production adapter with only its verified operations.
+4. Investigate OpenVPN Connect automation and platform-specific observation and
+   control. Distribute additional platform binaries after real-backend tests
+   establish their support.
+5. Add optional CLI-only installer/update handling when installation profiles
+   can be preserved across upgrades. Defaults continue to install the TUI.
+
+The earlier roadmap assumed fixed OpenVPN Connect command behavior and
+independent Community management connections. Those assumptions are replaced
+by the feasibility and lifecycle tests in the current plan.
+
+## Deferred TUI navigation
+
+Versioned TOML keybindings, help generated from a binding registry, and
+last-known-good hot reload belong in the TUI. The historical
+[workspace plan](ARCHITECTURE_REFACTOR_PLAN.md) retains the navigation proposal.
+Fixed keybindings stay active until that work lands.

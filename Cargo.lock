@@ -937,13 +937,59 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "operettui"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "clap",
- "crossterm",
  "futures",
- "ratatui",
+ "operettui-backend-openvpn3",
+ "operettui-cli",
+ "operettui-core",
+ "operettui-tui",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "operettui-backend-openvpn3"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "operettui-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "operettui-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "operettui-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "operettui-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "operettui-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "futures",
+ "operettui-core",
+ "ratatui",
  "thiserror 2.0.21",
  "tokio",
 ]

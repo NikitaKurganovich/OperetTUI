@@ -1,23 +1,25 @@
+#![cfg(unix)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use operettui::app::action::BackendEvent;
-use operettui::app::{App, ConfirmAction, FocusPane, ImportField, ImportModal};
-use operettui::cli::{Commands, ConfigCommands};
-use operettui::error::Error;
-use operettui::headless::execute_subcommand;
-use operettui::openvpn3::OpenVpn3Backend;
-use operettui::openvpn3::cli_backend::CliBackend;
-use operettui::openvpn3::models::{
-    CommandOutcome, ConfigProfile, ImportConfigRequest, LogEntry, LogLevel, Session, SessionAction,
-    SessionStats, SessionStatusKind, StatusSnapshot,
+use futures::StreamExt as _;
+use operettui_backend_openvpn3::cli_backend::CliBackend;
+use operettui_cli::cli::{Commands, ConfigCommands};
+use operettui_cli::error::Error as CliError;
+use operettui_cli::headless::execute_subcommand;
+use operettui_cli::output::{CommandOutcome, StatusSnapshot};
+use operettui_cli::update::UpdateCheck;
+use operettui_core::backend::VpnBackend;
+use operettui_core::domain::{
+    ConfigId, ImportConfigRequest, LogLevel, SessionAction, SessionId, SessionStatusKind,
 };
-use operettui::update::UpdateCheck;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use operettui_core::error::Error as CoreError;
+use operettui_core::service::VpnService;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,19 +65,6 @@ fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     assert!(status.success(), "install failed for test script");
     let _ = fs::remove_file(&src);
     final_path
-}
-
-fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
-    let buf = terminal.backend().buffer();
-    let mut lines = Vec::with_capacity(usize::from(buf.area.height));
-    for y in 0..buf.area.height {
-        let mut line = String::with_capacity(usize::from(buf.area.width));
-        for x in 0..buf.area.width {
-            line.push_str(buf[(x, y)].symbol());
-        }
-        lines.push(line);
-    }
-    lines.join("\n")
 }
 
 #[tokio::test]
@@ -186,17 +175,17 @@ esac
     assert_eq!(sessions[0].status_kind, SessionStatusKind::Connected);
 
     let stats = backend
-        .session_stats("/net/openvpn/v3/sessions/ses1")
+        .session_stats(&SessionId::new("/net/openvpn/v3/sessions/ses1"))
         .await
         .expect("stats succeed");
     assert_eq!(stats.tun_bytes_in, 3500);
     assert_eq!(stats.n_reconnect, 1);
 
     let start_msg = backend
-        .start_session("/net/openvpn/v3/configuration/cfg1")
+        .start_session(&ConfigId::new("/net/openvpn/v3/configuration/cfg1"))
         .await
         .expect("start succeeds");
-    assert!(start_msg.contains("/net/openvpn/v3/sessions/ses1"));
+    assert!(start_msg.message.contains("/net/openvpn/v3/sessions/ses1"));
 
     for action in [
         SessionAction::Pause,
@@ -205,27 +194,29 @@ esac
         SessionAction::Disconnect,
     ] {
         let msg = backend
-            .manage_session("/net/openvpn/v3/sessions/ses1", action)
+            .manage_session(&SessionId::new("/net/openvpn/v3/sessions/ses1"), action)
             .await
             .expect("manage succeeds");
-        assert_eq!(msg, "Session action ok");
+        assert_eq!(msg.message, "Session action ok");
     }
 
     let mut stream = backend
-        .stream_logs("/net/openvpn/v3/sessions/ses1", 4)
+        .stream_logs(&SessionId::new("/net/openvpn/v3/sessions/ses1"), 4)
         .await
         .expect("log stream starts");
-    let first = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
         .expect("log line 1 in time")
-        .expect("line 1 present");
+        .expect("line 1 present")
+        .expect("line read successfully");
     assert_eq!(first.level, LogLevel::Status);
     assert!(first.raw.contains("Connected to peer"));
 
-    let second = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+    let second = tokio::time::timeout(Duration::from_secs(3), stream.next())
         .await
         .expect("log line 2 in time")
-        .expect("line 2 present");
+        .expect("line 2 present")
+        .expect("line read successfully");
     assert_eq!(second.level, LogLevel::Warn);
     drop(stream);
 
@@ -242,7 +233,10 @@ esac
         })
         .await
         .expect("persistent import succeeds");
-    assert_eq!(imported.path, "/net/openvpn/v3/configuration/cfg_new");
+    assert_eq!(
+        imported.id.as_str(),
+        "/net/openvpn/v3/configuration/cfg_new"
+    );
     assert_eq!(imported.name, "ClientProfile");
 
     let imported_eph = backend
@@ -265,7 +259,7 @@ esac
         })
         .await
         .expect_err("missing file must fail pre-validation");
-    assert!(matches!(missing_file_err, Error::InvalidInput(_)));
+    assert!(matches!(missing_file_err, CoreError::InvalidInput(_)));
 
     let dir_err = backend
         .import_config(&ImportConfigRequest {
@@ -276,19 +270,22 @@ esac
         })
         .await
         .expect_err("directory must fail pre-validation");
-    assert!(matches!(dir_err, Error::InvalidInput(_)));
+    assert!(matches!(dir_err, CoreError::InvalidInput(_)));
 
     let rename_msg = backend
-        .rename_config("/net/openvpn/v3/configuration/cfg_new", "ClientRenamed")
+        .rename_config(
+            &ConfigId::new("/net/openvpn/v3/configuration/cfg_new"),
+            "ClientRenamed",
+        )
         .await
         .expect("rename succeeds");
-    assert_eq!(rename_msg, "Configuration updated");
+    assert_eq!(rename_msg.message, "Configuration updated");
 
     let remove_msg = backend
-        .remove_config("/net/openvpn/v3/configuration/cfg_new")
+        .remove_config(&ConfigId::new("/net/openvpn/v3/configuration/cfg_new"))
         .await
         .expect("remove succeeds");
-    assert_eq!(remove_msg, "Configuration removed");
+    assert_eq!(remove_msg.message, "Configuration removed");
 
     let recorded = fs::read_to_string(&inv_log).expect("read invocation log");
     assert!(recorded.contains("configs-list --json"));
@@ -317,13 +314,88 @@ esac
 }
 
 #[tokio::test]
+async fn log_stream_distinguishes_clean_end_from_process_failure() {
+    let dir = TempDir::new("log_exit");
+    let script = write_executable_script(
+        dir.path(),
+        "fake_log",
+        "#!/bin/sh\nprintf '[INFO] line\\n'\ncase \"$3\" in clean) exit 0 ;; *) exit 7 ;; esac\n",
+    );
+    let backend = CliBackend::new(script);
+
+    for (id, should_fail) in [("clean", false), ("failed", true)] {
+        let mut stream = backend
+            .stream_logs(&SessionId::new(id), 4)
+            .await
+            .expect("start log");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+            if should_fail {
+                let error = stream
+                    .next()
+                    .await
+                    .expect("terminal error")
+                    .expect_err("exit 7");
+                assert!(error.to_string().contains("exit 7"));
+            }
+            assert!(stream.next().await.is_none());
+        })
+        .await
+        .expect("stream ends on child exit");
+    }
+}
+
+#[tokio::test]
+async fn dropping_log_stream_stops_the_child() {
+    let dir = TempDir::new("log_cancel");
+    let script = write_executable_script(
+        dir.path(),
+        "fake_log",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\"\nexec sleep 60\n",
+    );
+    let backend = CliBackend::new(script);
+    let mut stream = backend
+        .stream_logs(&SessionId::new("session"), 4)
+        .await
+        .expect("start log");
+    let line = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("read PID in time")
+        .expect("PID present")
+        .expect("PID is a log line");
+    let pid = line
+        .raw
+        .parse::<u32>()
+        .expect("valid child PID")
+        .to_string();
+    let child_is_live = || {
+        StdCommand::new("kill")
+            .args(["-0", &pid])
+            .output()
+            .expect("check child PID")
+            .status
+            .success()
+    };
+    assert!(child_is_live());
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while child_is_live() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("log child is terminated and reaped");
+}
+
+#[tokio::test]
 async fn cli_backend_maps_missing_binary_and_nonzero_exit() {
     let missing = CliBackend::new("/nonexistent/path/to/operettui_openvpn3_missing");
     let err = missing
         .version()
         .await
         .expect_err("missing binary must error");
-    assert!(matches!(err, Error::BinaryNotFound { .. }));
+    assert!(matches!(err, CoreError::BackendUnavailable { .. }));
+    assert!(err.to_string().contains("openvpn3 binary not found"));
 
     let dir = TempDir::new("failing_cli");
     let script = write_executable_script(
@@ -341,197 +413,76 @@ exit 42
         .await
         .expect_err("non-zero exit must error");
     match err {
-        Error::CommandFailed { code, message, .. } => {
-            assert_eq!(code, Some(42));
+        CoreError::BackendFailure { message } => {
+            assert!(message.contains("exit 42"));
             assert!(message.contains("permission denied"));
         }
-        other => panic!("expected CommandFailed, got {other:?}"),
+        other => panic!("expected BackendFailure, got {other:?}"),
     }
 }
 
-#[test]
-fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
-    let backend = TestBackend::new(100, 32);
-    let mut terminal = Terminal::new(backend).expect("test terminal");
-
-    // 1. Empty state
-    let empty_app = App::new();
-    terminal
-        .draw(|f| operettui::ui::render(f, &empty_app))
-        .expect("draw empty");
-    let text = buffer_text(&terminal);
-    assert!(text.contains("OperetTUI"));
-    assert!(text.contains("[1] Sessions (0)"));
-    assert!(text.contains("[2] Details & Stats"));
-    assert!(text.contains("[3] Configs (0)"));
-    assert!(text.contains("[4] Logs"));
-    assert!(text.contains("No configuration profiles found"));
-
-    // 2. Populated state
-    let mut app = App::new();
-    let now = Instant::now();
-    app.apply_backend_event(
-        BackendEvent::VersionLoaded(Ok("OpenVPN3/Linux v27.1".to_string())),
-        now,
+#[tokio::test]
+async fn explicit_linux_ids_do_not_require_successful_listing() {
+    let dir = TempDir::new("explicit_ids");
+    let inv_log = dir.path().join("invocations.log");
+    let script = write_executable_script(
+        dir.path(),
+        "fake_openvpn3",
+        &format!(
+            r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{inv_log}"
+case "${{1:-}}" in
+  configs-list|sessions-list)
+    echo "listing unavailable" >&2
+    exit 17
+    ;;
+  session-start)
+    printf 'Started\n'
+    ;;
+  session-manage)
+    printf 'Disconnected\n'
+    ;;
+esac
+"#,
+            inv_log = inv_log.display()
+        ),
     );
-    app.apply_backend_event(
-        BackendEvent::SnapshotLoaded {
-            configs: Ok(vec![ConfigProfile {
-                path: "/net/openvpn/v3/configuration/cfg1".to_string(),
-                name: "RackNerd".to_string(),
-                imported: Some("2026-12-04 14:49:49".to_string()),
-                imported_tstamp: Some(1_796_384_989),
-                last_used: Some("2026-12-04 14:49:59".to_string()),
-                last_used_tstamp: Some(1_796_384_999),
-                use_count: 1,
-                dco: false,
-                valid: true,
-                transfer_owner_session: false,
-                tags: Vec::new(),
-                acl: None,
-            }]),
-            sessions: Ok(vec![Session {
-                path: "/net/openvpn/v3/sessions/ses1".to_string(),
-                config_name: "RackNerd".to_string(),
-                created: Some("2026-12-04 14:49:59".to_string()),
-                pid: Some(241_999),
-                owner: Some("babananick".to_string()),
-                device: Some("tun0".to_string()),
-                connected_to: Some("udp:142.11.255.34:1194".to_string()),
-                status: "Connection, Client connected".to_string(),
-                status_kind: SessionStatusKind::Connected,
-            }]),
-            stats: Some((
-                "/net/openvpn/v3/sessions/ses1".to_string(),
-                Ok(SessionStats {
-                    bytes_in: 1_048_576,
-                    bytes_out: 524_288,
-                    tun_bytes_in: 1_048_576,
-                    tun_bytes_out: 524_288,
-                    tun_packets_in: 1200,
-                    tun_packets_out: 900,
-                    n_reconnect: 2,
-                    keepalive_timeout: 1,
-                    ..SessionStats::default()
-                }),
-            )),
+    let vpn = VpnService::new(Arc::new(CliBackend::new(script)));
+
+    let disconnected = execute_subcommand(
+        &vpn,
+        Commands::Disconnect {
+            target: "  /net/openvpn/v3/sessions/explicit \t".to_string(),
+            json: true,
         },
-        now,
-    );
-    app.apply_backend_event(
-        BackendEvent::LogReceived {
-            session_path: "/net/openvpn/v3/sessions/ses1".to_string(),
-            entry: LogEntry {
-                raw: "2026-12-05 [STATUS] Client connected".to_string(),
-                level: LogLevel::Status,
-            },
+    )
+    .await
+    .expect("padded explicit disconnect succeeds");
+    let outcome: CommandOutcome = serde_json::from_str(&disconnected).expect("valid JSON");
+    assert_eq!(outcome.target, "/net/openvpn/v3/sessions/explicit");
+
+    let connected = execute_subcommand(
+        &vpn,
+        Commands::Connect {
+            target: "\t/net/openvpn/v3/configuration/explicit  ".to_string(),
+            json: true,
         },
-        now,
-    );
-    app.focus = FocusPane::Sessions;
+    )
+    .await
+    .expect("padded explicit connect succeeds");
+    let outcome: CommandOutcome = serde_json::from_str(&connected).expect("valid JSON");
+    assert_eq!(outcome.target, "/net/openvpn/v3/configuration/explicit");
 
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw populated");
-    let text = buffer_text(&terminal);
-    assert!(text.contains("RackNerd"));
-    assert!(text.contains("tun0"));
-    assert!(text.contains("1.0 MiB"));
-    assert!(text.contains("Client connected"));
-
-    // 3. Help overlay
-    app.show_help = true;
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw help modal");
-    assert!(buffer_text(&terminal).contains("OperetTUI Keybindings"));
-    app.show_help = false;
-
-    // 4. Confirm modal
-    app.confirm = Some(ConfirmAction::ManageSession {
-        session_path: "/net/openvpn/v3/sessions/ses1".to_string(),
-        config_name: "RackNerd".to_string(),
-        action: SessionAction::Disconnect,
-    });
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw confirm modal");
-    let confirm_text = buffer_text(&terminal);
-    assert!(confirm_text.contains("Confirm Disconnect"));
-    assert!(confirm_text.contains("Disconnect active session"));
-
-    // 5. Narrow terminal edge case
-    let narrow_backend = TestBackend::new(40, 12);
-    let mut narrow_terminal = Terminal::new(narrow_backend).expect("narrow terminal");
-    narrow_terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw narrow terminal without panic");
-
-    // 6. Short terminal collapses bottom panes while preserving Sessions & Details
-    let short_backend = TestBackend::new(80, 14);
-    let mut short_terminal = Terminal::new(short_backend).expect("short terminal");
-    short_terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw short terminal");
-    let short_text = buffer_text(&short_terminal);
-    assert!(short_text.contains("[1] Sessions (1)"));
-    assert!(short_text.contains("[2] Details & Stats"));
-    assert!(short_text.contains("[3] Configs & [4] Logs collapsed"));
-    assert!(!short_text.contains("[3] Configs (1)"));
-    assert!(!short_text.contains("[4] Logs (RackNerd)"));
-
-    // 7. Tiny terminal displays too-small notice cleanly
-    let tiny_backend = TestBackend::new(36, 8);
-    let mut tiny_terminal = Terminal::new(tiny_backend).expect("tiny terminal");
-    tiny_terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw tiny terminal");
-    let tiny_text = buffer_text(&tiny_terminal);
-    assert!(tiny_text.contains("Terminal too small"));
-    assert!(tiny_text.contains("min 40x10"));
-    assert!(!tiny_text.contains("[1] Sessions"));
-
-    // 8. ImportModal states (default, filled with hint, validation error)
-    app.confirm = None;
-    let modal = ImportModal {
-        file_path: "/tmp/office.ovpn".to_string(),
-        name: "Office".to_string(),
-        tags: "corp, eu".to_string(),
-        active_field: ImportField::FilePath,
-        completion_hint: Some("Matches: office.ovpn, office-eu.conf".to_string()),
-        ..ImportModal::default()
-    };
-    app.import_modal = Some(modal);
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw import modal with hint");
-    let import_text = buffer_text(&terminal);
-    assert!(import_text.contains("Import OpenVPN Profile"));
-    assert!(import_text.contains("/tmp/office.ovpn_"));
-    assert!(import_text.contains("Matches: office.ovpn"));
-
-    if let Some(m) = app.import_modal.as_mut() {
-        m.completion_hint = None;
-        m.validation_error = Some("File not found".to_string());
-    }
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw import modal with error");
-    assert!(buffer_text(&terminal).contains("Error: File not found"));
-
-    // 9. RemoveConfig confirm modal with active-session warning
-    app.import_modal = None;
-    app.confirm = Some(ConfirmAction::RemoveConfig {
-        config_path: "/net/openvpn/v3/configuration/cfg1".to_string(),
-        config_name: "RackNerd".to_string(),
-        has_active_session: true,
-    });
-    terminal
-        .draw(|f| operettui::ui::render(f, &app))
-        .expect("draw remove config confirm modal");
-    let remove_confirm_text = buffer_text(&terminal);
-    assert!(remove_confirm_text.contains("Confirm Remove Config"));
-    assert!(remove_confirm_text.contains("WARNING"));
+    let invocations = fs::read_to_string(inv_log).expect("read invocation log");
+    assert!(!invocations.contains("sessions-list"));
+    assert!(!invocations.contains("configs-list"));
+    assert!(invocations.lines().any(|line| {
+        line == "session-manage --path /net/openvpn/v3/sessions/explicit --disconnect"
+    }));
+    assert!(invocations.lines().any(|line| {
+        line == "session-start --config-path /net/openvpn/v3/configuration/explicit --background"
+    }));
 }
 
 #[tokio::test]
@@ -594,7 +545,11 @@ EOF
   "BYTES_IN": 4096,
   "BYTES_OUT": 2048,
   "TUN_BYTES_IN": 3500,
-  "TUN_BYTES_OUT": 1800
+  "TUN_BYTES_OUT": 1800,
+  "EXTRA_DECIMAL": 1.2345678901234567890123456789,
+  "EXTRA_LARGE_INT": 9007199254740993,
+  "EXTRA_NESTED": {{"attempts": [1, null, false], "detail": {{"phase": "handshake"}}}},
+  "EXTRA_NULL": null
 }}
 EOF
     ;;
@@ -622,10 +577,10 @@ esac
         ),
     );
 
-    let backend = CliBackend::new(&script);
+    let vpn = VpnService::new(Arc::new(CliBackend::new(&script)));
 
     let no_stats_out = execute_subcommand(
-        &backend,
+        &vpn,
         Commands::Status {
             json: true,
             no_stats: true,
@@ -652,11 +607,28 @@ esac
     assert_eq!(snap.backend, "openvpn3-linux");
     assert!(snap.capabilities.pause_resume);
     assert_eq!(snap.configs.len(), 3);
+    let stats = snap
+        .stats
+        .get("/net/openvpn/v3/sessions/ses1")
+        .expect("session stats");
+    assert_eq!(stats.bytes_in, 4096);
+    assert_eq!(stats.tun_bytes_in, 3500);
+    assert_eq!(stats.n_reconnect, 0);
     assert_eq!(
-        snap.stats
-            .get("/net/openvpn/v3/sessions/ses1")
-            .map(|s| s.tun_bytes_in),
-        Some(3500)
+        stats.extra.get("EXTRA_DECIMAL").map(String::as_str),
+        Some("1.2345678901234567890123456789")
+    );
+    assert_eq!(
+        stats.extra.get("EXTRA_LARGE_INT").map(String::as_str),
+        Some("9007199254740993")
+    );
+    assert_eq!(
+        stats.extra.get("EXTRA_NESTED").map(String::as_str),
+        Some(r#"{"attempts":[1,null,false],"detail":{"phase":"handshake"}}"#)
+    );
+    assert_eq!(
+        stats.extra.get("EXTRA_NULL").map(String::as_str),
+        Some("null")
     );
 
     let connect_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
@@ -706,7 +678,7 @@ esac
             "--disconnect",
         ),
     ] {
-        let out = execute_subcommand(&backend, cmd)
+        let out = execute_subcommand(&vpn, cmd)
             .await
             .expect("manage subcommand succeeds");
         let parsed: CommandOutcome = serde_json::from_str(&out).expect("outcome json");
@@ -736,7 +708,7 @@ esac
     );
 
     let ambig = execute_subcommand(
-        &backend,
+        &vpn,
         Commands::Connect {
             target: "DupVPN".to_string(),
             json: true,
@@ -792,7 +764,7 @@ esac
     assert_eq!(remove_outcome.target, "/net/openvpn/v3/configuration/cfg1");
 
     let rename_out = execute_subcommand(
-        &backend,
+        &vpn,
         Commands::Config {
             command: ConfigCommands::Rename {
                 target: "OfficeVPN".to_string(),
@@ -886,10 +858,10 @@ fn update_check_queries_local_bare_git_repo() {
     );
 }
 
-fn err_kind(err: &Error) -> &'static str {
+fn err_kind(err: &CliError) -> &'static str {
     match err {
-        Error::AmbiguousTarget { .. } => "ambiguous",
-        Error::TargetNotFound { .. } => "not_found",
+        CliError::Core(CoreError::AmbiguousTarget { .. }) => "ambiguous",
+        CliError::Core(CoreError::TargetNotFound { .. }) => "not_found",
         _ => "other",
     }
 }

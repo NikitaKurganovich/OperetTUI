@@ -1,6 +1,15 @@
 # Architecture Refactor Plan
 
-**Status:** planning only; no implementation is included in this change.
+**Status:** Phases 1–4 and the applicable Phase 6 cleanup are implemented. Phase 5 (TOML navigation and hot reload) is intentionally deferred; fixed keybindings remain active.
+
+**Historical design.** The CLI-first review supersedes the workspace layout,
+placement of `App`, and platform-based adapter taxonomy in this document.
+TUI state and its import-path interface now live in `crates/tui`.
+`crates/backend-openvpn3` identifies the implemented backend family, and both
+clients execute through the shared core `VpnService`. Use
+[the CLI-first plan](CLI_FIRST_ARCHITECTURE_PLAN.md) for current architecture,
+backend selection contracts, and delivery order. The navigation design here
+remains deferred TUI work and does not expand the VPN core.
 
 **Date:** 2026-12-10
 
@@ -158,7 +167,7 @@ Use these IDs in:
 - `BackendCommand` and `BackendEvent`.
 - Selection and statistics maps in `App`.
 
-The Linux adapter may represent an ID as a D-Bus path internally. Core must treat it only as an opaque backend-issued identifier. Headless target resolution must list and compare domain IDs rather than recognize `/net/openvpn/v3/...` prefixes.
+The Linux adapter may represent an ID as a D-Bus path internally. Core must treat it only as an opaque backend-issued identifier. Headless target resolution compares domain IDs verbatim and resolves aliases through listings. A backend may recognize its own explicit IDs to bypass listing; `/net/openvpn/v3/...` prefix recognition belongs only in the Linux adapter.
 
 ### 5.2 `VpnBackend`
 

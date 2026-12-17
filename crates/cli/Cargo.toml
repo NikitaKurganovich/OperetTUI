@@ -1,0 +1,22 @@
+[package]
+name = "operettui-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI argument parsing, headless commands, and update logic for OperetTUI"
+
+[dependencies]
+clap.workspace = true
+operettui-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+
+[lints]
+workspace = true

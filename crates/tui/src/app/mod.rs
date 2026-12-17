@@ -1,18 +1,20 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(test, unix))]
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::key::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::action::{BackendCommand, BackendEvent};
-use crate::openvpn3::expand_tilde_path;
-use crate::openvpn3::models::{
-    ConfigProfile, ImportConfigRequest, LogEntry, LogLevel, Session, SessionAction, SessionStats,
-    SessionStatusKind,
+use crate::ports::{ImportPathPort, NullImportPaths};
+use operettui_core::domain::{
+    BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest, LogEntry, LogLevel, Session,
+    SessionAction, SessionId, SessionStats, SessionStatusKind,
 };
 
 pub mod action;
-pub mod runner;
 
 const MAX_LOG_LINES: usize = 2000;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
@@ -67,12 +69,12 @@ impl FocusPane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     ManageSession {
-        session_path: String,
+        session_id: SessionId,
         config_name: String,
         action: SessionAction,
     },
     RemoveConfig {
-        config_path: String,
+        config_id: ConfigId,
         config_name: String,
         has_active_session: bool,
     },
@@ -195,14 +197,14 @@ impl ImportModal {
 
     /// Derives the default profile name shown as placeholder from the entered file path.
     #[must_use]
-    pub fn default_name_placeholder(&self) -> Option<String> {
+    pub fn default_name_placeholder(&self, paths: &dyn ImportPathPort) -> Option<String> {
         let trimmed = self.file_path.trim();
         if trimmed.is_empty() || trimmed == "~" || trimmed.ends_with('/') || trimmed.ends_with('\\')
         {
             return None;
         }
-        let expanded = expand_tilde_path(Path::new(trimmed));
-        if expanded.is_dir() {
+        let expanded = paths.resolve_path(Path::new(trimmed));
+        if paths.path_is_dir(&expanded) {
             return None;
         }
         expanded
@@ -213,92 +215,16 @@ impl ImportModal {
             .map(str::to_string)
     }
 
-    /// Completes `file_path` against directories and `.ovpn` / `.conf` files on disk.
-    pub fn complete_file_path(&mut self) {
+    /// Completes `file_path` through the host's native path port.
+    pub fn complete_file_path(&mut self, paths: &dyn ImportPathPort) {
         let raw = self.file_path.trim().to_string();
-        if raw == "~" {
-            self.file_path = "~/".to_string();
-            self.completion_hint = None;
-            self.validation_error = None;
-            return;
-        }
-
-        let (search_dir, file_prefix, display_dir_prefix) =
-            if let Some(after_tilde) = raw.strip_prefix("~/") {
-                let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
-                    self.completion_hint = Some("HOME is not set".to_string());
-                    return;
-                };
-                let home_dir = PathBuf::from(home);
-                if after_tilde.is_empty() {
-                    (home_dir, String::new(), "~/".to_string())
-                } else if after_tilde.ends_with('/') {
-                    (
-                        home_dir.join(after_tilde),
-                        String::new(),
-                        format!("~/{after_tilde}"),
-                    )
-                } else if let Some((dir_part, name_part)) = after_tilde.rsplit_once('/') {
-                    (
-                        home_dir.join(dir_part),
-                        name_part.to_string(),
-                        format!("~/{dir_part}/"),
-                    )
-                } else {
-                    (home_dir, after_tilde.to_string(), "~/".to_string())
-                }
-            } else if raw.is_empty() {
-                (PathBuf::from("."), String::new(), String::new())
-            } else if raw.ends_with('/') {
-                (PathBuf::from(&raw), String::new(), raw)
-            } else if let Some((dir_part, name_part)) = raw.rsplit_once('/') {
-                if dir_part.is_empty() {
-                    (PathBuf::from("/"), name_part.to_string(), "/".to_string())
-                } else {
-                    (
-                        PathBuf::from(dir_part),
-                        name_part.to_string(),
-                        format!("{dir_part}/"),
-                    )
-                }
-            } else {
-                (PathBuf::from("."), raw, String::new())
-            };
-
-        let entries = match std::fs::read_dir(&search_dir) {
-            Ok(rd) => rd,
+        let mut matches = match paths.complete_path(&raw) {
+            Ok(matches) => matches,
             Err(err) => {
-                self.completion_hint = Some(format!("Cannot read {}: {err}", search_dir.display()));
+                self.completion_hint = Some(err);
                 return;
             }
         };
-
-        let mut matches = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with('.') && !file_prefix.starts_with('.') {
-                continue;
-            }
-            if !name_str.starts_with(&file_prefix) {
-                continue;
-            }
-            let path = entry.path();
-            let is_dir = path.is_dir();
-            let is_ovpn = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("ovpn") || ext.eq_ignore_ascii_case("conf")
-                });
-            if is_dir {
-                matches.push(format!("{name_str}/"));
-            } else if is_ovpn {
-                matches.push(name_str.to_string());
-            }
-        }
         matches.sort();
 
         if matches.is_empty() {
@@ -307,14 +233,13 @@ impl ImportModal {
         }
 
         if matches.len() == 1 {
-            self.file_path = format!("{display_dir_prefix}{}", matches[0]);
+            self.file_path = matches.remove(0);
             self.completion_hint = None;
             self.validation_error = None;
             return;
         }
 
-        let lcp = longest_common_prefix(&matches);
-        self.file_path = format!("{display_dir_prefix}{lcp}");
+        self.file_path = longest_common_prefix(&matches);
         let preview: Vec<&str> = matches.iter().take(4).map(String::as_str).collect();
         let extra = if matches.len() > 4 {
             format!(" (+{} more)", matches.len() - 4)
@@ -326,31 +251,21 @@ impl ImportModal {
     }
 
     /// Validates modal inputs and builds an [`ImportConfigRequest`].
-    pub fn validate_and_build(&self) -> std::result::Result<ImportConfigRequest, String> {
+    pub fn validate_and_build(
+        &self,
+        paths: &dyn ImportPathPort,
+    ) -> std::result::Result<ImportConfigRequest, String> {
         let trimmed_path = self.file_path.trim();
         if trimmed_path.is_empty() {
             return Err("File path is required".to_string());
         }
 
-        let expanded = expand_tilde_path(Path::new(trimmed_path));
-        let meta = std::fs::metadata(&expanded).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                format!("File not found: {}", expanded.display())
-            } else {
-                format!("Cannot access file: {err}")
-            }
-        })?;
-        if !meta.is_file() {
-            return Err(format!(
-                "Path is not a regular file: {}",
-                expanded.display()
-            ));
-        }
-        std::fs::File::open(&expanded).map_err(|err| format!("File is not readable: {err}"))?;
+        let expanded = paths.resolve_path(Path::new(trimmed_path));
+        paths.validate_import_file(&expanded)?;
 
         let trimmed_name = self.name.trim();
         let name = if trimmed_name.is_empty() {
-            self.default_name_placeholder()
+            self.default_name_placeholder(paths)
                 .filter(|s| !s.starts_with('-') && !s.chars().any(char::is_control))
         } else {
             if trimmed_name.starts_with('-') {
@@ -378,7 +293,7 @@ impl ImportModal {
         }
 
         Ok(ImportConfigRequest {
-            file_path: PathBuf::from(trimmed_path),
+            file_path: expanded,
             name,
             persistent: self.persistent,
             tags,
@@ -444,30 +359,32 @@ pub struct ThroughputRate {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
-    pub should_quit: bool,
-    pub focus: FocusPane,
-    pub show_help: bool,
-    pub confirm: Option<ConfirmAction>,
-    pub import_modal: Option<ImportModal>,
-    pub openvpn3_version: Option<String>,
-    pub configs: Vec<ConfigProfile>,
-    pub selected_config_path: Option<String>,
-    pub pending_select_config_path: Option<String>,
-    pub sessions: Vec<Session>,
-    pub selected_session_path: Option<String>,
-    pub stats_by_session: HashMap<String, SessionStats>,
-    prev_stats: HashMap<String, ThroughputSample>,
-    pub rates_by_session: HashMap<String, ThroughputRate>,
-    pub active_log_session: Option<String>,
-    pub logs: VecDeque<LogEntry>,
-    pub log_scroll: usize,
-    pub log_follow: bool,
-    pub refresh_in_flight: bool,
+    should_quit: bool,
+    focus: FocusPane,
+    show_help: bool,
+    confirm: Option<ConfirmAction>,
+    import_modal: Option<ImportModal>,
+    backend_version: Option<String>,
+    configs: Vec<ConfigProfile>,
+    selected_config_id: Option<ConfigId>,
+    pending_select_config_id: Option<ConfigId>,
+    sessions: Vec<Session>,
+    selected_session_id: Option<SessionId>,
+    stats_by_session: HashMap<SessionId, SessionStats>,
+    prev_stats: HashMap<SessionId, ThroughputSample>,
+    rates_by_session: HashMap<SessionId, ThroughputRate>,
+    active_log_session: Option<SessionId>,
+    logs: VecDeque<LogEntry>,
+    log_scroll: usize,
+    log_follow: bool,
+    refresh_in_flight: bool,
     pending_refresh: bool,
-    pub action_in_flight: Option<String>,
-    pub last_refresh: Option<Instant>,
-    pub last_error: Option<String>,
-    pub toast: Option<Toast>,
+    action_in_flight: Option<String>,
+    last_refresh: Option<Instant>,
+    last_error: Option<String>,
+    toast: Option<Toast>,
+    capabilities: BackendCapabilities,
+    import_paths: Arc<dyn ImportPathPort>,
 }
 
 impl Default for App {
@@ -486,12 +403,12 @@ impl App {
             show_help: false,
             confirm: None,
             import_modal: None,
-            openvpn3_version: None,
+            backend_version: None,
             configs: Vec::new(),
-            selected_config_path: None,
-            pending_select_config_path: None,
+            selected_config_id: None,
+            pending_select_config_id: None,
             sessions: Vec::new(),
-            selected_session_path: None,
+            selected_session_id: None,
             stats_by_session: HashMap::new(),
             prev_stats: HashMap::new(),
             rates_by_session: HashMap::new(),
@@ -505,14 +422,204 @@ impl App {
             last_refresh: None,
             last_error: None,
             toast: None,
+            capabilities: BackendCapabilities::permissive(),
+            import_paths: Arc::new(NullImportPaths),
         }
+    }
+
+    /// Creates an `App` backed by the given filesystem port (production wiring).
+    #[must_use]
+    pub fn with_import_paths(import_paths: Arc<dyn ImportPathPort>) -> Self {
+        Self {
+            import_paths,
+            ..Self::new()
+        }
+    }
+
+    /// Replaces the active backend capabilities (gates actions and help).
+    pub fn set_capabilities(&mut self, capabilities: BackendCapabilities) {
+        self.capabilities = capabilities;
+    }
+
+    /// Returns the active backend capabilities.
+    #[must_use]
+    pub const fn capabilities(&self) -> BackendCapabilities {
+        self.capabilities
+    }
+
+    /// Returns the filesystem port used by the import flow.
+    #[must_use]
+    pub fn import_paths(&self) -> &dyn ImportPathPort {
+        self.import_paths.as_ref()
+    }
+
+    /// Requests application shutdown (named mutation for `should_quit`).
+    pub fn request_quit(&mut self) {
+        self.should_quit = true;
+    }
+
+    /// Returns whether shutdown has been requested.
+    #[must_use]
+    pub const fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    /// Returns the focused pane.
+    #[must_use]
+    pub const fn focus(&self) -> FocusPane {
+        self.focus
+    }
+
+    /// Moves focus to the given pane.
+    pub fn set_focus(&mut self, focus: FocusPane) {
+        self.focus = focus;
+    }
+
+    /// Returns whether the help overlay is visible.
+    #[must_use]
+    pub const fn show_help(&self) -> bool {
+        self.show_help
+    }
+
+    /// Shows or hides the help overlay, keeping modal states mutually exclusive.
+    pub fn set_show_help(&mut self, show: bool) {
+        self.show_help = show;
+        if show {
+            self.confirm = None;
+            self.import_modal = None;
+        }
+    }
+
+    /// Returns the pending confirmation, if any.
+    #[must_use]
+    pub const fn confirm(&self) -> Option<&ConfirmAction> {
+        self.confirm.as_ref()
+    }
+
+    /// Sets or clears the pending confirmation, keeping modal states mutually exclusive.
+    pub fn set_confirm(&mut self, confirm: Option<ConfirmAction>) {
+        self.confirm = confirm;
+        if self.confirm.is_some() {
+            self.show_help = false;
+            self.import_modal = None;
+        }
+    }
+
+    /// Returns the open import modal, if any.
+    #[must_use]
+    pub const fn import_modal(&self) -> Option<&ImportModal> {
+        self.import_modal.as_ref()
+    }
+
+    /// Returns the open import modal mutably, if any.
+    pub fn import_modal_mut(&mut self) -> Option<&mut ImportModal> {
+        self.import_modal.as_mut()
+    }
+
+    /// Opens or closes (`None`) the import modal, keeping modal states mutually exclusive.
+    pub fn set_import_modal(&mut self, modal: Option<ImportModal>) {
+        self.import_modal = modal;
+        if self.import_modal.is_some() {
+            self.show_help = false;
+            self.confirm = None;
+        }
+    }
+
+    /// Returns the backend version string, if loaded.
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        self.backend_version.as_deref()
+    }
+
+    /// Returns all configuration profiles.
+    #[must_use]
+    pub fn configs(&self) -> &[ConfigProfile] {
+        &self.configs
+    }
+
+    /// Returns all sessions.
+    #[must_use]
+    pub fn sessions(&self) -> &[Session] {
+        &self.sessions
+    }
+
+    /// Returns the selected configuration id, if any.
+    #[must_use]
+    pub const fn selected_config_id(&self) -> Option<&ConfigId> {
+        self.selected_config_id.as_ref()
+    }
+
+    /// Returns the selected session id, if any.
+    #[must_use]
+    pub const fn selected_session_id(&self) -> Option<&SessionId> {
+        self.selected_session_id.as_ref()
+    }
+
+    /// Returns per-session stats keyed by session id.
+    #[must_use]
+    pub fn stats_by_session(&self) -> &HashMap<SessionId, SessionStats> {
+        &self.stats_by_session
+    }
+
+    /// Returns per-session throughput rates keyed by session id.
+    #[must_use]
+    pub fn rates_by_session(&self) -> &HashMap<SessionId, ThroughputRate> {
+        &self.rates_by_session
+    }
+
+    /// Returns the session whose logs are attached, if any.
+    #[must_use]
+    pub const fn active_log_session(&self) -> Option<&SessionId> {
+        self.active_log_session.as_ref()
+    }
+
+    /// Returns the log buffer.
+    #[must_use]
+    pub fn logs(&self) -> &VecDeque<LogEntry> {
+        &self.logs
+    }
+
+    /// Returns the log scroll offset.
+    #[must_use]
+    pub const fn log_scroll(&self) -> usize {
+        self.log_scroll
+    }
+
+    /// Returns whether log follow mode is enabled.
+    #[must_use]
+    pub const fn log_follow(&self) -> bool {
+        self.log_follow
+    }
+
+    /// Returns whether a refresh is in flight.
+    #[must_use]
+    pub const fn refresh_in_flight(&self) -> bool {
+        self.refresh_in_flight
+    }
+
+    /// Returns the in-flight action description, if any.
+    #[must_use]
+    pub fn action_in_flight(&self) -> Option<&str> {
+        self.action_in_flight.as_deref()
+    }
+
+    /// Returns the last error message, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Returns the active toast, if any.
+    #[must_use]
+    pub const fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
     }
 
     /// Returns the index of the currently selected configuration profile, if any.
     #[must_use]
     pub fn selected_config_index(&self) -> Option<usize> {
-        let selected = self.selected_config_path.as_deref()?;
-        self.configs.iter().position(|c| c.path == selected)
+        let selected = self.selected_config_id.as_ref()?;
+        self.configs.iter().position(|c| &c.id == selected)
     }
 
     /// Returns the currently selected configuration profile, if any.
@@ -525,8 +632,8 @@ impl App {
     /// Returns the index of the currently selected session, if any.
     #[must_use]
     pub fn selected_session_index(&self) -> Option<usize> {
-        let selected = self.selected_session_path.as_deref()?;
-        self.sessions.iter().position(|s| s.path == selected)
+        let selected = self.selected_session_id.as_ref()?;
+        self.sessions.iter().position(|s| &s.id == selected)
     }
 
     /// Returns the currently selected session, if any.
@@ -539,15 +646,15 @@ impl App {
     /// Returns stats for the currently selected session, if loaded.
     #[must_use]
     pub fn selected_session_stats(&self) -> Option<&SessionStats> {
-        let path = self.selected_session_path.as_deref()?;
-        self.stats_by_session.get(path)
+        let id = self.selected_session_id.as_ref()?;
+        self.stats_by_session.get(id)
     }
 
     /// Returns the most recently computed throughput rates for the selected session, if any.
     #[must_use]
     pub fn selected_session_rate(&self) -> Option<ThroughputRate> {
-        let path = self.selected_session_path.as_deref()?;
-        self.rates_by_session.get(path).copied()
+        let id = self.selected_session_id.as_ref()?;
+        self.rates_by_session.get(id).copied()
     }
 
     /// Handles a terminal key event and returns any asynchronous backend commands to run.
@@ -557,7 +664,7 @@ impl App {
         }
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.should_quit = true;
+            self.request_quit();
             return Vec::new();
         }
 
@@ -581,7 +688,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => {
-                self.should_quit = true;
+                self.request_quit();
                 Vec::new()
             }
             KeyCode::Char('?') => {
@@ -613,7 +720,7 @@ impl App {
                 self.start_selected_config()
             }
             KeyCode::Char('a' | 'i') if self.focus == FocusPane::Configs => {
-                if self.action_in_flight.is_none() {
+                if self.action_in_flight.is_none() && self.capabilities.import_config {
                     self.import_modal = Some(ImportModal::default());
                 }
                 Vec::new()
@@ -674,7 +781,7 @@ impl App {
             BackendEvent::VersionLoaded(res) => {
                 match res {
                     Ok(version) => {
-                        self.openvpn3_version = Some(version);
+                        self.backend_version = Some(version);
                     }
                     Err(err) => {
                         self.last_error = Some(err.to_string());
@@ -694,8 +801,12 @@ impl App {
             } => {
                 self.action_in_flight = None;
                 match result {
-                    Ok(output) => {
-                        let first_line = output.lines().map(str::trim).find(|l| !l.is_empty());
+                    Ok(outcome) => {
+                        let first_line = outcome
+                            .message
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty());
                         let message = match first_line {
                             Some(line) if line.len() <= 64 => {
                                 format!("{description}: {line}")
@@ -716,8 +827,8 @@ impl App {
                 self.action_in_flight = None;
                 match result {
                     Ok(imported) => {
-                        self.pending_select_config_path = Some(imported.path.clone());
-                        self.selected_config_path = Some(imported.path);
+                        self.pending_select_config_id = Some(imported.id.clone());
+                        self.selected_config_id = Some(imported.id);
                         self.set_toast(
                             format!("Imported `{}`", imported.name),
                             ToastLevel::Success,
@@ -732,20 +843,14 @@ impl App {
                 }
                 self.request_refresh()
             }
-            BackendEvent::LogReceived {
-                session_path,
-                entry,
-            } => {
-                if self.active_log_session.as_deref() == Some(session_path.as_str()) {
+            BackendEvent::LogReceived { session_id, entry } => {
+                if self.active_log_session.as_ref() == Some(&session_id) {
                     self.push_log_entry(entry);
                 }
                 Vec::new()
             }
-            BackendEvent::LogStreamEnded {
-                session_path,
-                reason,
-            } => {
-                if self.active_log_session.as_deref() == Some(session_path.as_str())
+            BackendEvent::LogStreamEnded { session_id, reason } => {
+                if self.active_log_session.as_ref() == Some(&session_id)
                     && let Some(msg) = reason
                 {
                     self.push_log_entry(LogEntry {
@@ -792,7 +897,7 @@ impl App {
             }
             KeyCode::Tab => {
                 if modal.active_field == ImportField::FilePath {
-                    modal.complete_file_path();
+                    modal.complete_file_path(self.import_paths.as_ref());
                 } else {
                     modal.active_field = modal.active_field.next();
                     modal.completion_hint = None;
@@ -800,12 +905,19 @@ impl App {
                 self.import_modal = Some(modal.clone());
                 Vec::new()
             }
-            KeyCode::Enter => match modal.validate_and_build() {
+            KeyCode::Enter if !self.capabilities.import_config => {
+                modal.validation_error =
+                    Some("operation `config-import` is not supported by this backend".to_string());
+                modal.completion_hint = None;
+                self.import_modal = Some(modal.clone());
+                Vec::new()
+            }
+            KeyCode::Enter => match modal.validate_and_build(self.import_paths.as_ref()) {
                 Ok(request) => {
                     let label = request
                         .name
                         .clone()
-                        .or_else(|| modal.default_name_placeholder())
+                        .or_else(|| modal.default_name_placeholder(self.import_paths.as_ref()))
                         .unwrap_or_else(|| request.file_path.display().to_string());
                     self.action_in_flight = Some(format!("Importing {label}..."));
                     vec![BackendCommand::ImportConfig { request }]
@@ -868,15 +980,15 @@ impl App {
                 self.confirm = None;
                 match confirm {
                     ConfirmAction::ManageSession {
-                        session_path,
+                        session_id,
                         config_name,
                         action,
-                    } => self.dispatch_manage_session(session_path, config_name, action),
+                    } => self.dispatch_manage_session(session_id, config_name, action),
                     ConfirmAction::RemoveConfig {
-                        config_path,
+                        config_id,
                         config_name,
                         ..
-                    } => self.dispatch_remove_config(config_path, config_name),
+                    } => self.dispatch_remove_config(config_id, config_name),
                 }
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {
@@ -894,29 +1006,29 @@ impl App {
         }
         self.refresh_in_flight = true;
         vec![BackendCommand::RefreshAll {
-            selected_session_path: self.selected_session_path.clone(),
+            selected_session_id: self.selected_session_id.clone(),
         }]
     }
 
     fn move_selection(&mut self, delta: isize) -> Vec<BackendCommand> {
         match self.focus {
             FocusPane::Configs => {
-                self.selected_config_path = step_path_selection(
+                self.selected_config_id = step_id_selection(
                     &self.configs,
-                    self.selected_config_path.as_deref(),
-                    |c| c.path.as_str(),
+                    self.selected_config_id.as_ref(),
+                    |c| &c.id,
                     delta,
                 );
                 Vec::new()
             }
             FocusPane::Sessions => {
-                let next = step_path_selection(
+                let next = step_id_selection(
                     &self.sessions,
-                    self.selected_session_path.as_deref(),
-                    |s| s.path.as_str(),
+                    self.selected_session_id.as_ref(),
+                    |s| &s.id,
                     delta,
                 );
-                self.set_selected_session(next.as_deref())
+                self.set_selected_session(next.as_ref())
             }
             FocusPane::Logs => {
                 self.scroll_logs(delta);
@@ -929,12 +1041,12 @@ impl App {
     fn jump_start(&mut self) -> Vec<BackendCommand> {
         match self.focus {
             FocusPane::Configs => {
-                self.selected_config_path = self.configs.first().map(|c| c.path.clone());
+                self.selected_config_id = self.configs.first().map(|c| c.id.clone());
                 Vec::new()
             }
             FocusPane::Sessions => {
-                let first = self.sessions.first().map(|s| s.path.clone());
-                self.set_selected_session(first.as_deref())
+                let first = self.sessions.first().map(|s| s.id.clone());
+                self.set_selected_session(first.as_ref())
             }
             FocusPane::Logs => {
                 if !self.logs.is_empty() {
@@ -950,12 +1062,12 @@ impl App {
     fn jump_end(&mut self) -> Vec<BackendCommand> {
         match self.focus {
             FocusPane::Configs => {
-                self.selected_config_path = self.configs.last().map(|c| c.path.clone());
+                self.selected_config_id = self.configs.last().map(|c| c.id.clone());
                 Vec::new()
             }
             FocusPane::Sessions => {
-                let last = self.sessions.last().map(|s| s.path.clone());
-                self.set_selected_session(last.as_deref())
+                let last = self.sessions.last().map(|s| s.id.clone());
+                self.set_selected_session(last.as_ref())
             }
             FocusPane::Logs => {
                 self.log_scroll = 0;
@@ -981,27 +1093,31 @@ impl App {
         }
     }
 
-    fn set_selected_session(&mut self, next_path: Option<&str>) -> Vec<BackendCommand> {
-        if self.selected_session_path.as_deref() == next_path {
+    fn set_selected_session(&mut self, next_id: Option<&SessionId>) -> Vec<BackendCommand> {
+        if self.selected_session_id.as_ref() == next_id {
             return Vec::new();
         }
-        let next_owned = next_path.map(str::to_string);
-        self.selected_session_path.clone_from(&next_owned);
+        let next_owned = next_id.cloned();
+        self.selected_session_id.clone_from(&next_owned);
         self.active_log_session.clone_from(&next_owned);
         self.logs.clear();
         self.log_scroll = 0;
         self.log_follow = true;
 
-        let mut cmds = vec![BackendCommand::AttachLogs {
-            session_path: next_owned.clone(),
-        }];
-        if let Some(path) = next_owned
-            && !self.stats_by_session.contains_key(&path)
+        let mut cmds = if self.capabilities.live_logs {
+            vec![BackendCommand::AttachLogs {
+                session_id: next_owned.clone(),
+            }]
+        } else {
+            Vec::new()
+        };
+        if let Some(id) = next_owned.clone()
+            && !self.stats_by_session.contains_key(&id)
             && !self.refresh_in_flight
         {
             self.refresh_in_flight = true;
             cmds.push(BackendCommand::RefreshAll {
-                selected_session_path: Some(path),
+                selected_session_id: Some(id),
             });
         }
         cmds
@@ -1016,12 +1132,15 @@ impl App {
         };
         self.action_in_flight = Some(format!("Starting {}...", cfg.name));
         vec![BackendCommand::StartSession {
-            config_path: cfg.path,
+            config_id: cfg.id,
             config_name: cfg.name,
         }]
     }
 
     fn toggle_pause_selected_session(&mut self) -> Vec<BackendCommand> {
+        if !self.capabilities.pause_resume {
+            return Vec::new();
+        }
         if self.action_in_flight.is_some() {
             return Vec::new();
         }
@@ -1033,10 +1152,13 @@ impl App {
         } else {
             SessionAction::Pause
         };
-        self.dispatch_manage_session(session.path, session.config_name, action)
+        self.dispatch_manage_session(session.id, session.config_name, action)
     }
 
     fn prompt_confirm_action(&mut self, action: SessionAction) {
+        if !self.capabilities.supports_session_action(action) {
+            return;
+        }
         if self.action_in_flight.is_some() {
             return;
         }
@@ -1044,7 +1166,7 @@ impl App {
             return;
         };
         self.confirm = Some(ConfirmAction::ManageSession {
-            session_path: session.path.clone(),
+            session_id: session.id.clone(),
             config_name: session.config_name.clone(),
             action,
         });
@@ -1052,22 +1174,28 @@ impl App {
 
     fn dispatch_manage_session(
         &mut self,
-        session_path: String,
+        session_id: SessionId,
         config_name: String,
         action: SessionAction,
     ) -> Vec<BackendCommand> {
+        if !self.capabilities.supports_session_action(action) {
+            return Vec::new();
+        }
         if self.action_in_flight.is_some() {
             return Vec::new();
         }
         self.action_in_flight = Some(format!("{} {config_name}...", capitalize(action.label())));
         vec![BackendCommand::ManageSession {
-            session_path,
+            session_id,
             config_name,
             action,
         }]
     }
 
     fn prompt_remove_selected_config(&mut self) {
+        if !self.capabilities.remove_config {
+            return;
+        }
         if self.action_in_flight.is_some() {
             return;
         }
@@ -1076,7 +1204,7 @@ impl App {
         };
         let has_active_session = self.sessions.iter().any(|s| s.config_name == cfg.name);
         self.confirm = Some(ConfirmAction::RemoveConfig {
-            config_path: cfg.path.clone(),
+            config_id: cfg.id.clone(),
             config_name: cfg.name.clone(),
             has_active_session,
         });
@@ -1084,24 +1212,29 @@ impl App {
 
     fn dispatch_remove_config(
         &mut self,
-        config_path: String,
+        config_id: ConfigId,
         config_name: String,
     ) -> Vec<BackendCommand> {
+        if !self.capabilities.remove_config {
+            self.last_error =
+                Some("operation `config-remove` is not supported by this backend".to_string());
+            return Vec::new();
+        }
         if self.action_in_flight.is_some() {
             return Vec::new();
         }
         self.action_in_flight = Some(format!("Removing {config_name}..."));
         vec![BackendCommand::RemoveConfig {
-            config_path,
+            config_id,
             config_name,
         }]
     }
 
     fn apply_snapshot(
         &mut self,
-        configs_res: crate::error::Result<Vec<ConfigProfile>>,
-        sessions_res: crate::error::Result<Vec<Session>>,
-        stats_res: Option<(String, crate::error::Result<SessionStats>)>,
+        configs_res: operettui_core::error::Result<Vec<ConfigProfile>>,
+        sessions_res: operettui_core::error::Result<Vec<Session>>,
+        stats_res: Option<(SessionId, operettui_core::error::Result<SessionStats>)>,
         now: Instant,
     ) -> Vec<BackendCommand> {
         self.refresh_in_flight = false;
@@ -1112,20 +1245,20 @@ impl App {
         match configs_res {
             Ok(configs) => {
                 self.configs = configs;
-                if let Some(pending_path) = self.pending_select_config_path.as_deref() {
-                    if self.configs.iter().any(|c| c.path == pending_path) {
-                        self.selected_config_path = Some(pending_path.to_string());
-                        self.pending_select_config_path = None;
+                if let Some(pending_id) = self.pending_select_config_id.clone() {
+                    if self.configs.iter().any(|c| c.id == pending_id) {
+                        self.selected_config_id = Some(pending_id.clone());
+                        self.pending_select_config_id = None;
                     } else if !self.pending_refresh {
-                        self.pending_select_config_path = None;
+                        self.pending_select_config_id = None;
                     }
                 }
                 let still_exists = self
-                    .selected_config_path
-                    .as_deref()
-                    .is_some_and(|p| self.configs.iter().any(|c| c.path == p));
+                    .selected_config_id
+                    .as_ref()
+                    .is_some_and(|p| self.configs.iter().any(|c| &c.id == p));
                 if !still_exists {
-                    self.selected_config_path = self.configs.first().map(|c| c.path.clone());
+                    self.selected_config_id = self.configs.first().map(|c| c.id.clone());
                 }
             }
             Err(err) => {
@@ -1137,37 +1270,35 @@ impl App {
         }
 
         let mut follow_up = Vec::new();
-        let prev_session = self.selected_session_path.clone();
+        let prev_session = self.selected_session_id.clone();
 
         match sessions_res {
             Ok(sessions) => {
                 self.sessions = sessions;
-                let live_paths: HashSet<&str> =
-                    self.sessions.iter().map(|s| s.path.as_str()).collect();
-                self.stats_by_session
-                    .retain(|path, _| live_paths.contains(path.as_str()));
-                self.prev_stats
-                    .retain(|path, _| live_paths.contains(path.as_str()));
-                self.rates_by_session
-                    .retain(|path, _| live_paths.contains(path.as_str()));
+                let live_ids: HashSet<&SessionId> = self.sessions.iter().map(|s| &s.id).collect();
+                self.stats_by_session.retain(|id, _| live_ids.contains(id));
+                self.prev_stats.retain(|id, _| live_ids.contains(id));
+                self.rates_by_session.retain(|id, _| live_ids.contains(id));
 
                 let still_exists = self
-                    .selected_session_path
-                    .as_deref()
-                    .is_some_and(|p| live_paths.contains(p));
+                    .selected_session_id
+                    .as_ref()
+                    .is_some_and(|p| live_ids.contains(p));
                 if !still_exists {
-                    self.selected_session_path = self.sessions.first().map(|s| s.path.clone());
+                    self.selected_session_id = self.sessions.first().map(|s| s.id.clone());
                 }
 
-                if self.selected_session_path != prev_session {
+                if self.selected_session_id != prev_session {
                     self.active_log_session
-                        .clone_from(&self.selected_session_path);
+                        .clone_from(&self.selected_session_id);
                     self.logs.clear();
                     self.log_scroll = 0;
                     self.log_follow = true;
-                    follow_up.push(BackendCommand::AttachLogs {
-                        session_path: self.selected_session_path.clone(),
-                    });
+                    if self.capabilities.live_logs {
+                        follow_up.push(BackendCommand::AttachLogs {
+                            session_id: self.selected_session_id.clone(),
+                        });
+                    }
                 }
             }
             Err(err) => {
@@ -1179,36 +1310,36 @@ impl App {
         }
 
         let fetched_stats_path = stats_res.as_ref().map(|(path, _)| path.clone());
-        if let Some((session_path, Ok(new_stats))) = stats_res
-            && self.sessions.iter().any(|s| s.path == session_path)
+        if let Some((session_id, Ok(new_stats))) = stats_res
+            && self.sessions.iter().any(|s| s.id == session_id)
         {
-            if let Some(prev) = self.prev_stats.get(&session_path) {
+            if let Some(prev) = self.prev_stats.get(&session_id) {
                 let elapsed = now
                     .saturating_duration_since(prev.captured_at)
                     .as_secs_f64();
                 if elapsed > 0.01 {
                     let rate = compute_throughput_rate(&prev.stats, &new_stats, elapsed);
-                    self.rates_by_session.insert(session_path.clone(), rate);
+                    self.rates_by_session.insert(session_id.clone(), rate);
                 }
             }
             self.prev_stats.insert(
-                session_path.clone(),
+                session_id.clone(),
                 ThroughputSample {
                     stats: new_stats.clone(),
                     captured_at: now,
                 },
             );
-            self.stats_by_session.insert(session_path, new_stats);
+            self.stats_by_session.insert(session_id, new_stats);
         }
 
-        if let Some(ref current_session) = self.selected_session_path
-            && self.selected_session_path != prev_session
-            && fetched_stats_path.as_deref() != Some(current_session.as_str())
+        if let Some(ref current_session) = self.selected_session_id
+            && self.selected_session_id != prev_session
+            && fetched_stats_path.as_ref() != Some(current_session)
             && !self.refresh_in_flight
         {
             self.refresh_in_flight = true;
             follow_up.push(BackendCommand::RefreshAll {
-                selected_session_path: Some(current_session.clone()),
+                selected_session_id: Some(current_session.clone()),
             });
         }
 
@@ -1220,7 +1351,7 @@ impl App {
             self.pending_refresh = false;
             self.refresh_in_flight = true;
             follow_up.push(BackendCommand::RefreshAll {
-                selected_session_path: self.selected_session_path.clone(),
+                selected_session_id: self.selected_session_id.clone(),
             });
         }
 
@@ -1244,24 +1375,25 @@ impl App {
     }
 }
 
-fn step_path_selection<T, F>(
+fn step_id_selection<T, Id, F>(
     items: &[T],
-    current_path: Option<&str>,
-    path_of: F,
+    current_id: Option<&Id>,
+    id_of: F,
     delta: isize,
-) -> Option<String>
+) -> Option<Id>
 where
-    F: Fn(&T) -> &str,
+    Id: Clone + PartialEq,
+    F: Fn(&T) -> &Id,
 {
     if items.is_empty() {
         return None;
     }
-    let current_idx = current_path
-        .and_then(|path| items.iter().position(|item| path_of(item) == path))
+    let current_idx = current_id
+        .and_then(|id| items.iter().position(|item| id_of(item) == id))
         .unwrap_or(0);
     let max_idx = items.len().saturating_sub(1).cast_signed();
     let next_idx = (current_idx.cast_signed() + delta).clamp(0, max_idx) as usize;
-    Some(path_of(&items[next_idx]).to_string())
+    Some(id_of(&items[next_idx]).clone())
 }
 
 fn compute_throughput_rate(
@@ -1305,14 +1437,92 @@ fn capitalize(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use operettui_core::domain::ActionOutcome;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Test fake backed by the real temp filesystem (test-only dependency).
+    #[cfg(unix)]
+    #[derive(Debug, Default)]
+    struct TestImportPaths {
+        home_dir: Option<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl ImportPathPort for TestImportPaths {
+        fn home_dir(&self) -> Option<PathBuf> {
+            self.home_dir.clone().or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(PathBuf::from)
+            })
+        }
+
+        fn complete_path(&self, input: &str) -> Result<Vec<String>, String> {
+            let input_path = Path::new(input);
+            let (search_dir, file_prefix) = if input.ends_with('/') {
+                (input_path, "")
+            } else {
+                (
+                    input_path.parent().unwrap_or_else(|| Path::new(".")),
+                    input_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(""),
+                )
+            };
+            let display_prefix = &input[..input.len() - file_prefix.len()];
+            let read_dir = std::fs::read_dir(search_dir).map_err(|err| err.to_string())?;
+            let mut matches = Vec::new();
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !name.starts_with(file_prefix) {
+                    continue;
+                }
+                if path.is_dir() {
+                    matches.push(format!("{display_prefix}{name}/"));
+                } else if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("ovpn") || ext.eq_ignore_ascii_case("conf")
+                    })
+                {
+                    matches.push(format!("{display_prefix}{name}"));
+                }
+            }
+            Ok(matches)
+        }
+
+        fn path_is_dir(&self, path: &Path) -> bool {
+            path.is_dir()
+        }
+
+        fn validate_import_file(&self, path: &Path) -> Result<(), String> {
+            let meta = std::fs::metadata(path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    format!("File not found: {}", path.display())
+                } else {
+                    format!("Cannot access file: {err}")
+                }
+            })?;
+            if !meta.is_file() {
+                return Err(format!("Path is not a regular file: {}", path.display()));
+            }
+            std::fs::File::open(path).map_err(|err| format!("File is not readable: {err}"))?;
+            Ok(())
+        }
+    }
+
     fn sample_config(path: &str, name: &str) -> ConfigProfile {
         ConfigProfile {
-            path: path.to_string(),
+            id: ConfigId::new(path),
             name: name.to_string(),
             imported: None,
             imported_tstamp: None,
@@ -1329,7 +1539,7 @@ mod tests {
 
     fn sample_session(path: &str, name: &str, status: &str) -> Session {
         Session {
-            path: path.to_string(),
+            id: SessionId::new(path),
             config_name: name.to_string(),
             created: None,
             pid: None,
@@ -1337,7 +1547,11 @@ mod tests {
             device: Some("tun0".to_string()),
             connected_to: None,
             status: status.to_string(),
-            status_kind: SessionStatusKind::from_status_text(status),
+            status_kind: if status.contains("paused") {
+                SessionStatusKind::Paused
+            } else {
+                SessionStatusKind::Connected
+            },
         }
     }
 
@@ -1377,21 +1591,21 @@ mod tests {
             },
             now,
         );
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/a"));
-        assert_eq!(app.selected_session_path.as_deref(), Some("/ses/1"));
+        assert_eq!(app.selected_config_id, Some(ConfigId::new("/cfg/a")));
+        assert_eq!(app.selected_session_id, Some(SessionId::new("/ses/1")));
 
         let cmds = app.handle_key(press(KeyCode::Char('j')));
-        assert_eq!(app.selected_session_path.as_deref(), Some("/ses/2"));
+        assert_eq!(app.selected_session_id, Some(SessionId::new("/ses/2")));
         assert!(cmds.iter().any(|c| matches!(
             c,
             BackendCommand::AttachLogs {
-                session_path: Some(p)
-            } if p == "/ses/2"
+                session_id: Some(p)
+            } if p == &SessionId::new("/ses/2")
         )));
 
         app.handle_key(press(KeyCode::Char('3')));
         app.handle_key(press(KeyCode::Char('j')));
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/b"));
+        assert_eq!(app.selected_config_id, Some(ConfigId::new("/cfg/b")));
 
         // Reorder/insert before Beta: selection stays on /cfg/b and /ses/2
         app.apply_backend_event(
@@ -1409,8 +1623,8 @@ mod tests {
             },
             now + Duration::from_secs(2),
         );
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/b"));
-        assert_eq!(app.selected_session_path.as_deref(), Some("/ses/2"));
+        assert_eq!(app.selected_config_id, Some(ConfigId::new("/cfg/b")));
+        assert_eq!(app.selected_session_id, Some(SessionId::new("/ses/2")));
     }
 
     #[test]
@@ -1435,7 +1649,7 @@ mod tests {
         assert_eq!(
             cmds,
             vec![BackendCommand::ManageSession {
-                session_path: "/ses/1".to_string(),
+                session_id: SessionId::new("/ses/1"),
                 config_name: "Alpha".to_string(),
                 action: SessionAction::Pause,
             }]
@@ -1443,7 +1657,9 @@ mod tests {
         app.apply_backend_event(
             BackendEvent::ActionFinished {
                 description: "Pause Alpha".to_string(),
-                result: Ok(String::new()),
+                result: Ok(ActionOutcome {
+                    message: String::new(),
+                }),
             },
             now + Duration::from_secs(1),
         );
@@ -1454,7 +1670,7 @@ mod tests {
         assert_eq!(
             cmds,
             vec![BackendCommand::ManageSession {
-                session_path: "/ses/2".to_string(),
+                session_id: SessionId::new("/ses/2"),
                 config_name: "Beta".to_string(),
                 action: SessionAction::Resume,
             }]
@@ -1462,7 +1678,9 @@ mod tests {
         app.apply_backend_event(
             BackendEvent::ActionFinished {
                 description: "Resume Beta".to_string(),
-                result: Ok(String::new()),
+                result: Ok(ActionOutcome {
+                    message: String::new(),
+                }),
             },
             now + Duration::from_secs(2),
         );
@@ -1484,7 +1702,7 @@ mod tests {
         assert_eq!(
             cmds,
             vec![BackendCommand::ManageSession {
-                session_path: "/ses/2".to_string(),
+                session_id: SessionId::new("/ses/2"),
                 config_name: "Beta".to_string(),
                 action: SessionAction::Disconnect,
             }]
@@ -1514,7 +1732,7 @@ mod tests {
                     "Alpha",
                     "Connection, Client connected",
                 )]),
-                stats: Some(("/ses/1".to_string(), Ok(s1))),
+                stats: Some((SessionId::new("/ses/1"), Ok(s1))),
             },
             t0,
         );
@@ -1528,7 +1746,7 @@ mod tests {
                     "Alpha",
                     "Connection, Client connected",
                 )]),
-                stats: Some(("/ses/1".to_string(), Ok(s2))),
+                stats: Some((SessionId::new("/ses/1"), Ok(s2))),
             },
             t0 + Duration::from_secs(2),
         );
@@ -1540,7 +1758,7 @@ mod tests {
         for i in 0..2050 {
             app.apply_backend_event(
                 BackendEvent::LogReceived {
-                    session_path: "/ses/1".to_string(),
+                    session_id: SessionId::new("/ses/1"),
                     entry: LogEntry {
                         raw: format!("line {i}"),
                         level: LogLevel::Info,
@@ -1553,6 +1771,7 @@ mod tests {
         assert_eq!(app.logs.front().map(|e| e.raw.as_str()), Some("line 50"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn import_modal_handles_completion_validation_submit_and_auto_select() {
         let unique = format!(
@@ -1570,8 +1789,8 @@ mod tests {
         std::fs::write(&ovpn_b, "client\n").expect("write ovpn_b");
         std::fs::write(&ignored, "ignore\n").expect("write notes");
 
-        let mut app = App::new();
-        app.focus = FocusPane::Configs;
+        let mut app = App::with_import_paths(Arc::new(TestImportPaths::default()));
+        app.set_focus(FocusPane::Configs);
         app.handle_key(press(KeyCode::Char('a')));
         let mut modal = app.import_modal.as_ref().expect("modal opened").clone();
         assert!(modal.persistent);
@@ -1598,11 +1817,13 @@ mod tests {
         let modal = app.import_modal.as_ref().expect("modal open after 2nd tab");
         assert_eq!(modal.file_path, ovpn_a.display().to_string());
         assert_eq!(
-            modal.default_name_placeholder().as_deref(),
+            modal
+                .default_name_placeholder(&TestImportPaths::default())
+                .as_deref(),
             Some("office-us")
         );
         let default_req = modal
-            .validate_and_build()
+            .validate_and_build(&TestImportPaths::default())
             .expect("blank name defaults to file stem");
         assert_eq!(default_req.name.as_deref(), Some("office-us"));
 
@@ -1648,8 +1869,8 @@ mod tests {
         let now = Instant::now();
         let follow_up = app.apply_backend_event(
             BackendEvent::ConfigImported {
-                result: Ok(crate::openvpn3::models::ImportedConfig {
-                    path: "/cfg/new".to_string(),
+                result: Ok(operettui_core::domain::ImportedConfig {
+                    id: ConfigId::new("/cfg/new"),
                     name: "OfficeUS".to_string(),
                 }),
             },
@@ -1659,7 +1880,7 @@ mod tests {
             follow_up.as_slice(),
             [BackendCommand::RefreshAll { .. }]
         ));
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/new"));
+        assert_eq!(app.selected_config_id, Some(ConfigId::new("/cfg/new")));
 
         app.apply_backend_event(
             BackendEvent::SnapshotLoaded {
@@ -1672,8 +1893,8 @@ mod tests {
             },
             now + Duration::from_secs(1),
         );
-        assert_eq!(app.selected_config_path.as_deref(), Some("/cfg/new"));
-        assert!(app.pending_select_config_path.is_none());
+        assert_eq!(app.selected_config_id, Some(ConfigId::new("/cfg/new")));
+        assert!(app.pending_select_config_id.is_none());
 
         // Validation error keeps modal open
         app.handle_key(press(KeyCode::Char('i')));
@@ -1687,6 +1908,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_submits_the_same_resolved_path_it_validates() {
+        let unique = format!(
+            "operettui_resolved_import_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        std::fs::write(temp_dir.join("office.ovpn"), "client\n").expect("write profile");
+        let paths = TestImportPaths {
+            home_dir: Some(temp_dir.clone()),
+        };
+        let modal = ImportModal {
+            file_path: "~/office.ovpn".to_string(),
+            ..ImportModal::default()
+        };
+
+        let request = modal.validate_and_build(&paths).expect("valid request");
+        assert_eq!(request.file_path, temp_dir.join("office.ovpn"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn modal_transitions_are_mutually_exclusive() {
+        let mut app = App::new();
+        app.set_import_modal(Some(ImportModal::default()));
+        app.set_show_help(true);
+        assert!(app.show_help());
+        assert!(app.import_modal().is_none());
+        assert!(app.confirm().is_none());
+
+        app.set_confirm(Some(ConfirmAction::RemoveConfig {
+            config_id: ConfigId::new("/cfg/a"),
+            config_name: "Alpha".to_string(),
+            has_active_session: false,
+        }));
+        assert!(!app.show_help());
+        assert!(app.confirm().is_some());
+        assert!(app.import_modal().is_none());
+
+        app.set_import_modal(Some(ImportModal::default()));
+        assert!(!app.show_help());
+        assert!(app.confirm().is_none());
+        assert!(app.import_modal().is_some());
+    }
+
+    #[test]
+    fn unsupported_capabilities_gate_actions() {
+        let mut app = App::new();
+        let now = Instant::now();
+        app.apply_backend_event(
+            BackendEvent::SnapshotLoaded {
+                configs: Ok(vec![sample_config("/cfg/a", "Alpha")]),
+                sessions: Ok(vec![sample_session(
+                    "/ses/1",
+                    "Alpha",
+                    "Connection, Client connected",
+                )]),
+                stats: None,
+            },
+            now,
+        );
+        app.set_capabilities(BackendCapabilities {
+            pause_resume: false,
+            restart: false,
+            import_config: false,
+            remove_config: false,
+            ..BackendCapabilities::permissive()
+        });
+
+        // Pause/resume and restart are gated off.
+        assert_eq!(app.handle_key(press(KeyCode::Char('p'))), Vec::new());
+        assert_eq!(app.handle_key(press(KeyCode::Char('R'))), Vec::new());
+        assert!(app.confirm.is_none());
+
+        // Import and remove are gated off in the Configs pane.
+        app.set_focus(FocusPane::Configs);
+        assert_eq!(app.handle_key(press(KeyCode::Char('a'))), Vec::new());
+        assert!(app.import_modal.is_none());
+        assert_eq!(app.handle_key(press(KeyCode::Char('x'))), Vec::new());
+        assert!(app.confirm.is_none());
+
+        // Public modal APIs cannot bypass dispatch-time capability checks.
+        app.set_import_modal(Some(ImportModal::default()));
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), Vec::new());
+        assert!(
+            app.import_modal
+                .as_ref()
+                .and_then(|modal| modal.validation_error.as_deref())
+                .is_some_and(|error| error.contains("not supported"))
+        );
+        app.set_confirm(Some(ConfirmAction::RemoveConfig {
+            config_id: ConfigId::new("/cfg/a"),
+            config_name: "Alpha".to_string(),
+            has_active_session: false,
+        }));
+        assert_eq!(app.handle_key(press(KeyCode::Enter)), Vec::new());
+        assert!(
+            app.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not supported"))
+        );
+    }
+
+    #[test]
+    fn live_logs_capability_gates_attach_commands() {
+        let mut app = App::new();
+        let now = Instant::now();
+        app.set_capabilities(BackendCapabilities {
+            live_logs: false,
+            ..BackendCapabilities::permissive()
+        });
+        let follow_up = app.apply_backend_event(
+            BackendEvent::SnapshotLoaded {
+                configs: Ok(Vec::new()),
+                sessions: Ok(vec![
+                    sample_session("/ses/1", "Alpha", "Connection, Client connected"),
+                    sample_session("/ses/2", "Beta", "Connection, Client connected"),
+                ]),
+                stats: None,
+            },
+            now,
+        );
+        assert!(
+            !follow_up
+                .iter()
+                .any(|cmd| matches!(cmd, BackendCommand::AttachLogs { .. })),
+            "no AttachLogs when live_logs unsupported: {follow_up:?}"
+        );
+    }
+
+    #[test]
+    fn key_modifiers_compose_and_match() {
+        let mods = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(mods.contains(KeyModifiers::CONTROL));
+        assert!(mods.contains(KeyModifiers::ALT));
+        assert!(mods.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT));
+        assert!(!mods.intersects(KeyModifiers::SHIFT));
+        assert!(!KeyModifiers::NONE.contains(KeyModifiers::CONTROL));
     }
 
     #[test]
@@ -1714,11 +2081,11 @@ mod tests {
         app.handle_key(press(KeyCode::Char('x')));
         match &app.confirm {
             Some(ConfirmAction::RemoveConfig {
-                config_path,
+                config_id,
                 has_active_session,
                 ..
             }) => {
-                assert_eq!(config_path, "/cfg/a");
+                assert_eq!(config_id.as_str(), "/cfg/a");
                 assert!(*has_active_session);
             }
             other => panic!("expected RemoveConfig confirm, got {other:?}"),
@@ -1747,7 +2114,7 @@ mod tests {
         assert_eq!(
             cmds,
             vec![BackendCommand::RemoveConfig {
-                config_path: "/cfg/b".to_string(),
+                config_id: ConfigId::new("/cfg/b"),
                 config_name: "Beta".to_string(),
             }]
         );

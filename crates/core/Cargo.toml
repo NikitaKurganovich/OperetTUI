@@ -1,0 +1,16 @@
+[package]
+name = "operettui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-neutral VPN domain, backend interface, and use cases for OperetTUI"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
