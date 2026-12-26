@@ -55,5 +55,6 @@
   "panel.removeProfileTooltip": "Remove profile (x)",
   "panel.removeConfirmMessage": "Remove OpenVPN profile \"%1\"?",
   "panel.removeConfirmButton": "Remove",
-  "panel.removingAction": "Removing %1…"
+  "panel.removingAction": "Removing %1…",
+  "panel.staleSelection": "Backend selection changed — refreshing…"
 }

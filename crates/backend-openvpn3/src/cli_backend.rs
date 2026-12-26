@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,6 +10,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::Stream;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -17,12 +19,12 @@ use tokio::task::JoinHandle;
 use crate::error::{Error as ProcessError, Result as ProcessResult};
 use crate::parser::{
     parse_config_import_output, parse_configs_json, parse_log_line, parse_session_stats_json,
-    parse_sessions_list, parse_version_output,
+    parse_sessions_list, parse_version_details, parse_version_output,
 };
 use operettui_core::backend::{LogStream, VpnBackend};
 use operettui_core::domain::{
-    ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
-    ImportedConfig, LogEntry, Session, SessionAction, SessionId, SessionStats,
+    ActionOutcome, BackendCapabilities, BackendProbe, ConfigId, ConfigProfile, ImportConfigRequest,
+    ImportedConfig, LogEntry, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
 };
 use operettui_core::error::{Error, Result};
 
@@ -91,6 +93,15 @@ pub const fn session_action_flag(action: SessionAction) -> &'static str {
 }
 
 /// [`VpnBackend`] implementation that shells out to the `openvpn3` CLI.
+///
+/// # Identifier stability and reuse
+///
+/// `OpenVPN` 3 Linux exposes D-Bus object paths as backend-issued identifiers:
+/// - Configuration IDs under `/net/openvpn/v3/configuration/...` are owned by
+///   `openvpn3-service-configmgr`.
+/// - Session IDs under `/net/openvpn/v3/sessions/...` are owned by
+///   `openvpn3-service-sessionmgr`, remain valid for the session lifetime, and
+///   are validated by daemon ACLs and object existence on every call.
 #[derive(Debug, Clone)]
 pub struct CliBackend {
     binary: PathBuf,
@@ -196,6 +207,70 @@ impl VpnBackend for CliBackend {
             import_config: true,
             remove_config: true,
             manage_config: true,
+        }
+    }
+
+    fn selection_identity(&self) -> SelectionIdentity {
+        let bus_address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+        selection_identity_for(&self.binary, bus_address.as_deref())
+    }
+
+    async fn probe(&self) -> BackendProbe {
+        let backend = self.backend_name();
+        let selection_identity = self.selection_identity();
+        let capabilities = self.capabilities();
+        let binary_display = self.binary.display().to_string();
+
+        let (cli_version, core_version) =
+            match self.run_command(&["version"], self.query_timeout).await {
+                Ok(stdout) => parse_version_details(&stdout),
+                Err(err @ ProcessError::BinaryNotFound { .. }) => {
+                    return BackendProbe {
+                        backend,
+                        selection_identity,
+                        installed: false,
+                        client_identity: Some(binary_display),
+                        service_context: Some(dbus_service_context(None)),
+                        runtime_ready: false,
+                        readiness_error: Some(err.to_string()),
+                        capabilities,
+                    };
+                }
+                Err(err) => {
+                    return BackendProbe {
+                        backend,
+                        selection_identity,
+                        installed: true,
+                        client_identity: Some(binary_display),
+                        service_context: Some(dbus_service_context(None)),
+                        runtime_ready: false,
+                        readiness_error: Some(err.to_string()),
+                        capabilities,
+                    };
+                }
+            };
+
+        let client_identity = if cli_version.is_empty() {
+            binary_display
+        } else {
+            format!("{cli_version} ({binary_display})")
+        };
+        let service_context = dbus_service_context(core_version.as_deref());
+
+        let (runtime_ready, readiness_error) = match self.list_sessions().await {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
+
+        BackendProbe {
+            backend,
+            selection_identity,
+            installed: true,
+            client_identity: Some(client_identity),
+            service_context: Some(service_context),
+            runtime_ready,
+            readiness_error,
+            capabilities,
         }
     }
 
@@ -521,4 +596,83 @@ fn validate_cli_arg<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
         )));
     }
     Ok(trimmed)
+}
+
+fn dbus_service_context(core_version: Option<&str>) -> String {
+    let base = "OpenVPN 3 D-Bus service (net.openvpn.v3.*); CLI executable is a client of the D-Bus service";
+    match core_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(core) => format!("{base} [core: {core}]"),
+        None => base.to_string(),
+    }
+}
+
+fn sanitize_dbus_bus_context(raw: Option<&str>) -> &str {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "default-system-bus";
+    };
+    let end = trimmed.find([',', ';']).unwrap_or(trimmed.len());
+    let sanitized = trimmed[..end].trim();
+    if sanitized.is_empty() {
+        "default-system-bus"
+    } else {
+        sanitized
+    }
+}
+
+fn selection_identity_for(binary: &Path, bus_address: Option<&str>) -> SelectionIdentity {
+    let mut hasher = Sha256::new();
+    hasher.update(b"operettui-selection-v1\0");
+    hasher.update(b"openvpn3-linux\0");
+    hasher.update(binary.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(sanitize_dbus_bus_context(bus_address).as_bytes());
+    let digest = hasher.finalize();
+
+    let mut value = String::with_capacity(3 + digest.len() * 2);
+    value.push_str("v1:");
+    for byte in digest {
+        let _ = write!(value, "{byte:02x}");
+    }
+    SelectionIdentity::new(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_identity_is_deterministic_opaque_and_context_sensitive() {
+        let bin_a = Path::new("/usr/bin/openvpn3");
+        let bin_b = Path::new("/opt/openvpn3/bin/openvpn3");
+        let bus_with_params =
+            Some("unix:path=/run/dbus/system_bus_socket,guid=secret123;auth=token");
+        let bus_without_params = Some("unix:path=/run/dbus/system_bus_socket");
+
+        let id_a1 = selection_identity_for(bin_a, bus_with_params);
+        let id_a2 = selection_identity_for(bin_a, bus_without_params);
+        let id_b = selection_identity_for(bin_b, bus_without_params);
+
+        assert_eq!(id_a1, id_a2);
+        assert_ne!(id_a1, id_b);
+
+        let hex = id_a1.as_str().strip_prefix("v1:").expect("v1 prefix");
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(!id_a1.as_str().contains("/usr/bin/openvpn3"));
+        assert!(!id_a1.as_str().contains("secret123"));
+        assert!(!id_a1.as_str().contains("token"));
+    }
+
+    #[test]
+    fn sanitize_dbus_bus_context_strips_parameters_and_defaults() {
+        assert_eq!(sanitize_dbus_bus_context(None), "default-system-bus");
+        assert_eq!(sanitize_dbus_bus_context(Some("   ")), "default-system-bus");
+        assert_eq!(
+            sanitize_dbus_bus_context(Some("unix:path=/run/dbus/bus,guid=abc;foo=bar")),
+            "unix:path=/run/dbus/bus"
+        );
+    }
 }

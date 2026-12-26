@@ -54,6 +54,10 @@ backend_id!(
     "Opaque configuration-profile identifier issued by a backend."
 );
 backend_id!(SessionId, "Opaque session identifier issued by a backend.");
+backend_id!(
+    SelectionIdentity,
+    "Opaque comparison identity scoped to the active backend adapter and its resource context. Contains no credentials."
+);
 
 // ---------------------------------------------------------------------------
 // Domain models (platform-neutral; no Serde/wire representation in core)
@@ -251,4 +255,17 @@ impl BackendCapabilities {
 pub struct LogEntry {
     pub raw: String,
     pub level: LogLevel,
+}
+
+/// Observation returned when probing a backend adapter's availability and readiness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendProbe {
+    pub backend: &'static str,
+    pub selection_identity: SelectionIdentity,
+    pub installed: bool,
+    pub client_identity: Option<String>,
+    pub service_context: Option<String>,
+    pub runtime_ready: bool,
+    pub readiness_error: Option<String>,
+    pub capabilities: BackendCapabilities,
 }

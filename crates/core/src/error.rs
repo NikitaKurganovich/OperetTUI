@@ -37,6 +37,12 @@ pub enum Error {
     /// User-provided input, path, or argument failed validation.
     #[error("{0}")]
     InvalidInput(String),
+
+    /// The active backend selection changed since the caller's status snapshot.
+    #[error(
+        "active backend selection changed (expected `{expected}`, actual `{actual}`); refresh status and retry"
+    )]
+    StaleSelection { expected: String, actual: String },
 }
 
 /// Convenience result alias using [`enum@Error`].

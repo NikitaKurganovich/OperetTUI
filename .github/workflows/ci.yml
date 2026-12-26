@@ -42,6 +42,12 @@ jobs:
           fi
       - name: Run Omarchy extension model tests
         run: node --test extensions/omarchy-shell/tests/model.test.mjs
+      - name: Build and run Omarchy CLI contract tests
+        if: runner.os != 'Windows'
+        run: |
+          cargo build -p operettui
+          cargo build -p operettui --no-default-features --target-dir target-cli-only
+          OPERETTUI_BIN=target/debug/operettui OPERETTUI_CLI_ONLY_BIN=target-cli-only/debug/operettui node --test extensions/omarchy-shell/tests/cli_contract.test.mjs
       - name: Check and test installation scripts
         if: runner.os == 'Linux'
         run: |

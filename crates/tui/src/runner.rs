@@ -12,6 +12,8 @@ use crate::app::action::{BackendCommand, BackendEvent};
 use crate::error::Result;
 use crate::input::map_key_event;
 use crate::paths::LocalImportPaths;
+use crate::ports::{SelectionStatus, SelectionWatcherPort, StaticSelectionWatcher};
+use operettui_core::domain::SelectionIdentity;
 use operettui_core::service::{Inventory, Target, VpnService};
 
 /// Runtime knobs for the interactive runner, supplied by the composition root.
@@ -43,9 +45,19 @@ impl Drop for TerminalGuard {
 
 /// Runs the interactive Ratatui event loop until the user quits or a termination signal arrives.
 pub async fn run(options: RunnerOptions, vpn: VpnService) -> Result<()> {
+    run_with_watcher(options, vpn, Arc::new(StaticSelectionWatcher)).await
+}
+
+/// Runs the interactive Ratatui event loop with an external backend selection watcher.
+pub async fn run_with_watcher(
+    options: RunnerOptions,
+    vpn: VpnService,
+    watcher: Arc<dyn SelectionWatcherPort>,
+) -> Result<()> {
     let mut guard = TerminalGuard::new();
     let mut app = App::with_import_paths(Arc::new(LocalImportPaths));
     app.set_capabilities(vpn.capabilities());
+    let startup_identity = vpn.selection_identity();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<BackendEvent>();
     let mut active_log_task: Option<(operettui_core::domain::SessionId, JoinHandle<()>)> = None;
@@ -55,12 +67,16 @@ pub async fn run(options: RunnerOptions, vpn: VpnService) -> Result<()> {
         cmds.extend(app.tick(Instant::now()));
         cmds
     };
-    dispatch_commands(
+    dispatch_commands_checked(
+        &mut app,
         initial_cmds,
         &vpn,
         &options,
         &event_tx,
         &mut active_log_task,
+        watcher.as_ref(),
+        &startup_identity,
+        Instant::now(),
     );
 
     let mut term_events = EventStream::new();
@@ -93,7 +109,17 @@ pub async fn run(options: RunnerOptions, vpn: VpnService) -> Result<()> {
                 match maybe_term {
                     Some(Ok(Event::Key(key))) => {
                         let cmds = app.handle_key(map_key_event(key));
-                        dispatch_commands(cmds, &vpn, &options, &event_tx, &mut active_log_task);
+                        let _ = dispatch_commands_checked(
+                            &mut app,
+                            cmds,
+                            &vpn,
+                            &options,
+                            &event_tx,
+                            &mut active_log_task,
+                            watcher.as_ref(),
+                            &startup_identity,
+                            Instant::now(),
+                        );
                         needs_redraw = true;
                     }
                     Some(Ok(Event::Resize(_, _))) => {
@@ -111,15 +137,49 @@ pub async fn run(options: RunnerOptions, vpn: VpnService) -> Result<()> {
             maybe_backend = event_rx.recv() => {
                 if let Some(event) = maybe_backend {
                     let cmds = app.apply_backend_event(event, Instant::now());
-                    dispatch_commands(cmds, &vpn, &options, &event_tx, &mut active_log_task);
+                    let _ = dispatch_commands_checked(
+                        &mut app,
+                        cmds,
+                        &vpn,
+                        &options,
+                        &event_tx,
+                        &mut active_log_task,
+                        watcher.as_ref(),
+                        &startup_identity,
+                        Instant::now(),
+                    );
                     needs_redraw = true;
                 }
             }
             _ = refresh_ticker.tick() => {
-                let cmds = app.tick(Instant::now());
-                if !cmds.is_empty() {
-                    dispatch_commands(cmds, &vpn, &options, &event_tx, &mut active_log_task);
+                let now = Instant::now();
+                if app.selection_changed().is_none()
+                    && handle_selection_status(
+                        &mut app,
+                        watcher.check_selection(&startup_identity),
+                        &mut active_log_task,
+                        now,
+                    )
+                {
                     needs_redraw = true;
+                } else {
+                    let cmds = app.tick(now);
+                    if !cmds.is_empty() {
+                        let changed = dispatch_commands_checked(
+                            &mut app,
+                            cmds,
+                            &vpn,
+                            &options,
+                            &event_tx,
+                            &mut active_log_task,
+                            watcher.as_ref(),
+                            &startup_identity,
+                            now,
+                        );
+                        if changed || !app.should_quit() {
+                            needs_redraw = true;
+                        }
+                    }
                 }
             }
             _ = ui_ticker.tick() => {
@@ -163,6 +223,60 @@ async fn wait_sigterm(signal: &mut tokio::signal::unix::Signal) {
 #[cfg(not(unix))]
 async fn wait_sigterm(_signal: &mut ()) {
     std::future::pending::<()>().await;
+}
+
+fn handle_selection_status(
+    app: &mut App,
+    status: SelectionStatus,
+    active_log_task: &mut Option<(operettui_core::domain::SessionId, JoinHandle<()>)>,
+    now: Instant,
+) -> bool {
+    let msg = match status {
+        SelectionStatus::Unchanged => return false,
+        SelectionStatus::Changed { backend_kind, .. } => format!(
+            "Active backend changed to `{backend_kind}`. Polling and logs stopped; restart OperetTUI to use the new backend."
+        ),
+        SelectionStatus::Invalid { message } => format!(
+            "Backend configuration is invalid: {message}. Polling and logs stopped; fix config and restart OperetTUI."
+        ),
+    };
+    if let Some((_, handle)) = active_log_task.take() {
+        handle.abort();
+    }
+    let _ = app.mark_selection_changed(msg, now);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_commands_checked(
+    app: &mut App,
+    commands: Vec<BackendCommand>,
+    vpn: &VpnService,
+    options: &RunnerOptions,
+    tx: &mpsc::UnboundedSender<BackendEvent>,
+    active_log_task: &mut Option<(operettui_core::domain::SessionId, JoinHandle<()>)>,
+    watcher: &dyn SelectionWatcherPort,
+    startup_identity: &SelectionIdentity,
+    now: Instant,
+) -> bool {
+    let needs_check = commands
+        .iter()
+        .any(|cmd| !matches!(cmd, BackendCommand::AttachLogs { session_id: None }));
+    if needs_check {
+        if app.selection_changed().is_some() {
+            return false;
+        }
+        if handle_selection_status(
+            app,
+            watcher.check_selection(startup_identity),
+            active_log_task,
+            now,
+        ) {
+            return true;
+        }
+    }
+    dispatch_commands(commands, vpn, options, tx, active_log_task);
+    false
 }
 
 fn dispatch_commands(
@@ -329,5 +443,316 @@ fn dispatch_commands(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use operettui_core::backend::{LogStream, VpnBackend};
+    use operettui_core::domain::{
+        ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
+        ImportedConfig, Session, SessionAction, SessionId, SessionStats,
+    };
+    use operettui_core::error::Result as CoreResult;
+
+    struct CountingBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl VpnBackend for CountingBackend {
+        fn backend_name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::permissive()
+        }
+
+        fn version<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<String>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok("v1".to_string()) })
+        }
+
+        fn list_configs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = CoreResult<Vec<ConfigProfile>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_sessions<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<Vec<Session>>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn session_stats<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 SessionId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<SessionStats>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(SessionStats::default()) })
+        }
+
+        fn start_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _config_id: &'life1 ConfigId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ActionOutcome {
+                    message: "started".to_string(),
+                })
+            })
+        }
+
+        fn manage_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 SessionId,
+            _action: SessionAction,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ActionOutcome {
+                    message: "managed".to_string(),
+                })
+            })
+        }
+
+        fn stream_logs<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _session_id: &'life1 SessionId,
+            _log_level: u8,
+        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<LogStream>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Box::pin(futures::stream::empty()) as LogStream) })
+        }
+
+        fn import_config<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _req: &'life1 ImportConfigRequest,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ImportedConfig>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ImportedConfig {
+                    id: ConfigId::new("/cfg/1"),
+                    name: "cfg".to_string(),
+                })
+            })
+        }
+
+        fn remove_config<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _config_id: &'life1 ConfigId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ActionOutcome {
+                    message: "removed".to_string(),
+                })
+            })
+        }
+
+        fn rename_config<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _config_id: &'life1 ConfigId,
+            _new_name: &'life2 str,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(ActionOutcome {
+                    message: "renamed".to_string(),
+                })
+            })
+        }
+    }
+
+    struct StubWatcher {
+        status: Mutex<SelectionStatus>,
+    }
+
+    impl SelectionWatcherPort for StubWatcher {
+        fn check_selection(&self, _startup_identity: &SelectionIdentity) -> SelectionStatus {
+            self.status.lock().expect("lock status").clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_commands_checked_aborts_logs_and_skips_backend_on_changed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let vpn = VpnService::new(Arc::new(CountingBackend {
+            calls: Arc::clone(&calls),
+        }));
+        let startup_identity = vpn.selection_identity();
+        let watcher = StubWatcher {
+            status: Mutex::new(SelectionStatus::Changed {
+                expected: startup_identity.clone(),
+                actual: SelectionIdentity::new("v1:other"),
+                backend_kind: "other".to_string(),
+            }),
+        };
+        let options = RunnerOptions {
+            refresh_interval: Duration::from_secs(1),
+            log_level: 3,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let log_handle = tokio::spawn(std::future::pending::<()>());
+        let mut active_log_task = Some((SessionId::new("/ses/1"), log_handle));
+        let mut app = App::new();
+
+        let cmds = vec![
+            BackendCommand::RefreshAll {
+                selected_session_id: None,
+            },
+            BackendCommand::StartSession {
+                config_id: ConfigId::new("/cfg/1"),
+                config_name: "Alpha".to_string(),
+            },
+            BackendCommand::ManageSession {
+                session_id: SessionId::new("/ses/1"),
+                config_name: "Alpha".to_string(),
+                action: SessionAction::Pause,
+            },
+        ];
+
+        let changed = dispatch_commands_checked(
+            &mut app,
+            cmds,
+            &vpn,
+            &options,
+            &tx,
+            &mut active_log_task,
+            &watcher,
+            &startup_identity,
+            Instant::now(),
+        );
+        assert!(changed);
+        assert!(active_log_task.is_none());
+        assert!(
+            app.selection_changed()
+                .is_some_and(|m| m.contains("Active backend changed to `other`"))
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dispatch_commands_checked_aborts_logs_and_skips_backend_on_invalid() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let vpn = VpnService::new(Arc::new(CountingBackend {
+            calls: Arc::clone(&calls),
+        }));
+        let startup_identity = vpn.selection_identity();
+        let watcher = StubWatcher {
+            status: Mutex::new(SelectionStatus::Invalid {
+                message: "parse error".to_string(),
+            }),
+        };
+        let options = RunnerOptions {
+            refresh_interval: Duration::from_secs(1),
+            log_level: 3,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let log_handle = tokio::spawn(std::future::pending::<()>());
+        let mut active_log_task = Some((SessionId::new("/ses/1"), log_handle));
+        let mut app = App::new();
+
+        let changed = dispatch_commands_checked(
+            &mut app,
+            vec![BackendCommand::RefreshAll {
+                selected_session_id: None,
+            }],
+            &vpn,
+            &options,
+            &tx,
+            &mut active_log_task,
+            &watcher,
+            &startup_identity,
+            Instant::now(),
+        );
+        assert!(changed);
+        assert!(active_log_task.is_none());
+        assert!(
+            app.selection_changed()
+                .is_some_and(|m| m.contains("Backend configuration is invalid: parse error"))
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -2,8 +2,54 @@ use crate::cli::{Commands, ConfigCommands};
 use crate::error::{Error, Result};
 use crate::output::{CommandOutcome, StatusSnapshot as StatusSnapshotDto};
 use crate::update::UpdateOptions;
-use operettui_core::domain::{ImportConfigRequest, SessionAction};
+use operettui_core::domain::{
+    ConfigId, ImportConfigRequest, SelectionIdentity, SessionAction, SessionId,
+};
 use operettui_core::service::{StatusSnapshot, Target, VpnService};
+
+enum ResolvedTarget<Id> {
+    Id(Id),
+    AliasOrId(String),
+}
+
+impl<Id> ResolvedTarget<Id> {
+    fn as_target(&self) -> Target<'_, Id> {
+        match self {
+            Self::Id(id) => Target::Id(id),
+            Self::AliasOrId(raw) => Target::AliasOrId(raw),
+        }
+    }
+}
+
+fn resolve_action_target<Id: From<String>>(
+    vpn: &VpnService,
+    target: Option<&str>,
+    id: Option<&str>,
+    selection: Option<&str>,
+) -> Result<ResolvedTarget<Id>> {
+    match (target, id, selection) {
+        (_, Some(raw_id), Some(raw_selection)) => {
+            if raw_selection.trim().is_empty() {
+                return Err(Error::InvalidInput(
+                    "selection identity must not be empty".to_string(),
+                ));
+            }
+            if raw_id.trim().is_empty() {
+                return Err(Error::InvalidInput(
+                    "target ID must not be empty".to_string(),
+                ));
+            }
+            vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+            Ok(ResolvedTarget::Id(Id::from(raw_id.to_string())))
+        }
+        (_, Some(_), None) => Err(Error::InvalidInput("--id requires --selection".to_string())),
+        (_, None, Some(_)) => Err(Error::InvalidInput("--selection requires --id".to_string())),
+        (Some(raw_target), None, None) => Ok(ResolvedTarget::AliasOrId(raw_target.to_string())),
+        (None, None, None) => Err(Error::InvalidInput(
+            "target or --selection/--id is required".to_string(),
+        )),
+    }
+}
 
 /// Executes a headless CLI subcommand and formats the output string.
 pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<String> {
@@ -16,23 +62,85 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
                 Ok(format_status_text(&snapshot))
             }
         }
-        Commands::Connect { target, json } => {
-            let (config_id, outcome) = vpn.start_session(Target::AliasOrId(&target)).await?;
+        Commands::Connect {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            let resolved: ResolvedTarget<ConfigId> =
+                resolve_action_target(vpn, target.as_deref(), id.as_deref(), selection.as_deref())?;
+            let (config_id, outcome) = vpn.start_session(resolved.as_target()).await?;
             let message = outcome.message;
             format_outcome("connect", config_id.as_str().to_string(), message, json)
         }
-        Commands::Disconnect { target, json } => {
-            run_manage_subcommand(vpn, &target, SessionAction::Disconnect, json).await
+        Commands::Disconnect {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            run_manage_subcommand(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                SessionAction::Disconnect,
+                json,
+            )
+            .await
         }
-        Commands::Pause { target, json } => {
-            run_manage_subcommand(vpn, &target, SessionAction::Pause, json).await
+        Commands::Pause {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            run_manage_subcommand(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                SessionAction::Pause,
+                json,
+            )
+            .await
         }
-        Commands::Resume { target, json } => {
-            run_manage_subcommand(vpn, &target, SessionAction::Resume, json).await
+        Commands::Resume {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            run_manage_subcommand(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                SessionAction::Resume,
+                json,
+            )
+            .await
         }
-        Commands::Restart { target, json } => {
-            run_manage_subcommand(vpn, &target, SessionAction::Restart, json).await
+        Commands::Restart {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            run_manage_subcommand(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                SessionAction::Restart,
+                json,
+            )
+            .await
         }
+        Commands::Backend { .. } => Err(Error::InvalidInput(
+            "backend commands must be executed through the CLI entrypoint".to_string(),
+        )),
         Commands::Config { command } => execute_config_subcommand(vpn, command).await,
         Commands::Update {
             check,
@@ -64,8 +172,17 @@ async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) ->
             name,
             ephemeral,
             tags,
+            selection,
             json,
         } => {
+            if let Some(raw_selection) = selection.as_deref() {
+                if raw_selection.trim().is_empty() {
+                    return Err(Error::InvalidInput(
+                        "selection identity must not be empty".to_string(),
+                    ));
+                }
+                vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+            }
             let req = ImportConfigRequest {
                 file_path: file,
                 name,
@@ -80,8 +197,15 @@ async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) ->
                 json,
             )
         }
-        ConfigCommands::Remove { target, json } => {
-            let (config_id, outcome) = vpn.remove_config(Target::AliasOrId(&target)).await?;
+        ConfigCommands::Remove {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            let resolved: ResolvedTarget<ConfigId> =
+                resolve_action_target(vpn, target.as_deref(), id.as_deref(), selection.as_deref())?;
+            let (config_id, outcome) = vpn.remove_config(resolved.as_target()).await?;
             let message = outcome.message;
             format_outcome(
                 "config-remove",
@@ -93,10 +217,18 @@ async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) ->
         ConfigCommands::Rename {
             target,
             new_name,
+            id,
+            selection,
+            new_name_flag,
             json,
         } => {
+            let resolved: ResolvedTarget<ConfigId> =
+                resolve_action_target(vpn, target.as_deref(), id.as_deref(), selection.as_deref())?;
+            let effective_name = new_name
+                .or(new_name_flag)
+                .ok_or_else(|| Error::InvalidInput("new profile name is required".to_string()))?;
             let (config_id, outcome) = vpn
-                .rename_config(Target::AliasOrId(&target), &new_name)
+                .rename_config(resolved.as_target(), &effective_name)
                 .await?;
             let message = outcome.message;
             format_outcome(
@@ -111,13 +243,14 @@ async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) ->
 
 async fn run_manage_subcommand(
     vpn: &VpnService,
-    target: &str,
+    target: Option<&str>,
+    id: Option<&str>,
+    selection: Option<&str>,
     action: SessionAction,
     json: bool,
 ) -> Result<String> {
-    let (session_id, outcome) = vpn
-        .manage_session(Target::AliasOrId(target), action)
-        .await?;
+    let resolved: ResolvedTarget<SessionId> = resolve_action_target(vpn, target, id, selection)?;
+    let (session_id, outcome) = vpn.manage_session(resolved.as_target(), action).await?;
     format_outcome(
         action.label(),
         session_id.to_string(),
@@ -147,6 +280,7 @@ fn format_status_text(snapshot: &StatusSnapshot) -> String {
     let dto = StatusSnapshotDto::from(snapshot);
     let version = dto.version.as_deref().unwrap_or("unknown");
     lines.push(format!("Backend: {} ({version})", snapshot.backend));
+    lines.push(format!("Selection: {}", dto.selection_identity));
     lines.push(if snapshot.inventory.configs.is_ok() {
         format!("Configs: {}", dto.configs.len())
     } else {
@@ -525,7 +659,9 @@ mod tests {
         let output = execute_subcommand(
             &vpn,
             Commands::Disconnect {
-                target: "session:rack".to_string(),
+                target: Some("session:rack".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
         )
@@ -537,7 +673,9 @@ mod tests {
         let output = execute_subcommand(
             &vpn,
             Commands::Connect {
-                target: "config:office".to_string(),
+                target: Some("config:office".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
         )
@@ -594,11 +732,15 @@ mod tests {
         let vpn = VpnService::new(backend.clone());
         let commands = vec![
             Commands::Pause {
-                target: "session:rack".to_string(),
+                target: Some("session:rack".to_string()),
+                id: None,
+                selection: None,
                 json: false,
             },
             Commands::Restart {
-                target: "session:rack".to_string(),
+                target: Some("session:rack".to_string()),
+                id: None,
+                selection: None,
                 json: false,
             },
             Commands::Config {
@@ -607,19 +749,25 @@ mod tests {
                     name: None,
                     ephemeral: false,
                     tags: Vec::new(),
+                    selection: None,
                     json: false,
                 },
             },
             Commands::Config {
                 command: ConfigCommands::Remove {
-                    target: "config:rack".to_string(),
+                    target: Some("config:rack".to_string()),
+                    id: None,
+                    selection: None,
                     json: false,
                 },
             },
             Commands::Config {
                 command: ConfigCommands::Rename {
-                    target: "config:rack".to_string(),
-                    new_name: "New name".to_string(),
+                    target: Some("config:rack".to_string()),
+                    new_name: Some("New name".to_string()),
+                    id: None,
+                    selection: None,
+                    new_name_flag: None,
                     json: false,
                 },
             },
@@ -634,7 +782,10 @@ mod tests {
                 Error::Core(CoreError::UnsupportedOperation { .. })
             ));
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
 
         let session_id = SessionId::new("session:already-selected");
         let config_id = ConfigId::new("config:already-selected");
@@ -661,7 +812,10 @@ mod tests {
                 Err(CoreError::UnsupportedOperation { .. })
             ));
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]
@@ -696,7 +850,9 @@ mod tests {
         let out = execute_subcommand(
             &vpn,
             Commands::Connect {
-                target: "Office".to_string(),
+                target: Some("Office".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
         )
@@ -710,7 +866,9 @@ mod tests {
         let pause_out = execute_subcommand(
             &vpn,
             Commands::Pause {
-                target: "tun0".to_string(),
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
         )
@@ -742,6 +900,7 @@ mod tests {
                     name: Some("CorpVPN".to_string()),
                     ephemeral: false,
                     tags: vec!["work".to_string()],
+                    selection: None,
                     json: true,
                 },
             },
@@ -763,6 +922,7 @@ mod tests {
                     name: None,
                     ephemeral: true,
                     tags: Vec::new(),
+                    selection: None,
                     json: false,
                 },
             },
@@ -775,7 +935,9 @@ mod tests {
             &vpn,
             Commands::Config {
                 command: ConfigCommands::Remove {
-                    target: "RackNerd".to_string(),
+                    target: Some("RackNerd".to_string()),
+                    id: None,
+                    selection: None,
                     json: true,
                 },
             },
@@ -791,8 +953,11 @@ mod tests {
             &vpn,
             Commands::Config {
                 command: ConfigCommands::Rename {
-                    target: "config:office".to_string(),
-                    new_name: "HQ".to_string(),
+                    target: Some("config:office".to_string()),
+                    new_name: Some("HQ".to_string()),
+                    id: None,
+                    selection: None,
+                    new_name_flag: None,
                     json: true,
                 },
             },
@@ -809,5 +974,199 @@ mod tests {
         assert!(calls.iter().any(|c| c == "import:/tmp/guest.ovpn:false:"));
         assert!(calls.iter().any(|c| c == "remove:config:rack"));
         assert!(calls.iter().any(|c| c == "rename:config:office:HQ"));
+    }
+
+    #[tokio::test]
+    async fn status_json_includes_selection_identity() {
+        let backend = Arc::new(NonLinuxBackend::sample());
+        let vpn = VpnService::new(backend.clone());
+        let expected = vpn.selection_identity().as_str().to_string();
+        let output = execute_subcommand(
+            &vpn,
+            Commands::Status {
+                json: true,
+                no_stats: true,
+            },
+        )
+        .await
+        .expect("status json");
+        let parsed: serde_json::Value = serde_json::from_str(&output).expect("valid json");
+        assert_eq!(parsed["selection_identity"], expected);
+
+        let text = format_status_text(&vpn.status(false).await.expect("status text"));
+        assert!(text.contains(&format!("Selection: {expected}")));
+    }
+
+    #[tokio::test]
+    async fn machine_actions_verify_selection_and_skip_listing() {
+        let backend = Arc::new(NonLinuxBackend::sample());
+        let vpn = VpnService::new(backend.clone());
+        let sel = vpn.selection_identity().as_str().to_string();
+
+        execute_subcommand(
+            &vpn,
+            Commands::Connect {
+                target: None,
+                id: Some("opaque cfg ".to_string()),
+                selection: Some(sel.clone()),
+                json: true,
+            },
+        )
+        .await
+        .expect("machine connect");
+        execute_subcommand(
+            &vpn,
+            Commands::Disconnect {
+                target: None,
+                id: Some("opaque ses ".to_string()),
+                selection: Some(sel.clone()),
+                json: true,
+            },
+        )
+        .await
+        .expect("machine disconnect");
+        execute_subcommand(
+            &vpn,
+            Commands::Pause {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some(sel.clone()),
+                json: true,
+            },
+        )
+        .await
+        .expect("machine pause");
+        execute_subcommand(
+            &vpn,
+            Commands::Resume {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some(sel.clone()),
+                json: true,
+            },
+        )
+        .await
+        .expect("machine resume");
+        execute_subcommand(
+            &vpn,
+            Commands::Restart {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some(sel.clone()),
+                json: true,
+            },
+        )
+        .await
+        .expect("machine restart");
+        execute_subcommand(
+            &vpn,
+            Commands::Config {
+                command: ConfigCommands::Remove {
+                    target: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some(sel.clone()),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .expect("machine remove");
+        execute_subcommand(
+            &vpn,
+            Commands::Config {
+                command: ConfigCommands::Rename {
+                    target: None,
+                    new_name: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some(sel),
+                    new_name_flag: Some("Renamed".to_string()),
+                    json: true,
+                },
+            },
+        )
+        .await
+        .expect("machine rename");
+
+        let calls = backend.calls.lock().expect("calls lock");
+        assert!(!calls.iter().any(|c| c.starts_with("list-")));
+        assert!(calls.contains(&"start:opaque cfg ".to_string()));
+        assert!(calls.contains(&"manage:opaque ses :disconnect".to_string()));
+        assert!(calls.contains(&"manage:ses:1:pause".to_string()));
+        assert!(calls.contains(&"manage:ses:1:resume".to_string()));
+        assert!(calls.contains(&"manage:ses:1:restart".to_string()));
+        assert!(calls.contains(&"remove:cfg:1".to_string()));
+        assert!(calls.contains(&"rename:cfg:1:Renamed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_selection_fails_before_capability_checks_and_dispatch() {
+        let mut backend = NonLinuxBackend::sample();
+        backend.capabilities = BackendCapabilities {
+            pause_resume: false,
+            restart: false,
+            session_stats: false,
+            multi_session: false,
+            live_logs: false,
+            import_config: false,
+            remove_config: false,
+            manage_config: false,
+        };
+        let backend = Arc::new(backend);
+        let vpn = VpnService::new(backend.clone());
+
+        let commands = vec![
+            Commands::Connect {
+                target: None,
+                id: Some("cfg:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Pause {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Config {
+                command: ConfigCommands::Import {
+                    file: PathBuf::from("profile.ovpn"),
+                    name: None,
+                    ephemeral: false,
+                    tags: Vec::new(),
+                    selection: Some("wrong-sel".to_string()),
+                    json: true,
+                },
+            },
+            Commands::Config {
+                command: ConfigCommands::Remove {
+                    target: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some("wrong-sel".to_string()),
+                    json: true,
+                },
+            },
+            Commands::Config {
+                command: ConfigCommands::Rename {
+                    target: None,
+                    new_name: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some("wrong-sel".to_string()),
+                    new_name_flag: Some("New".to_string()),
+                    json: true,
+                },
+            },
+        ];
+
+        for cmd in commands {
+            let err = execute_subcommand(&vpn, cmd)
+                .await
+                .expect_err("stale selection must fail");
+            assert!(matches!(err, Error::Core(CoreError::StaleSelection { .. })));
+            assert_eq!(err.code(), "stale_selection");
+        }
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
     }
 }

@@ -25,6 +25,7 @@ Panel {
     id: vpn
     settings: root.settings
     panelOpen: root.opened
+    staleSelectionMessage: strings.t("panel.staleSelection")
   }
 
   // Cursor state: "header" (0=refresh, 1=openTui) | "sessions" | "profiles"
@@ -173,7 +174,7 @@ Panel {
     if (focusSection === "profiles") {
       var cfg = selectedProfile()
       if (cfg && cfg.valid) {
-        vpn.connectProfile(cfg.path, strings.t("panel.connectingAction").arg(cfg.name))
+        vpn.connectProfile(cfg.path, strings.t("panel.connectingAction").arg(cfg.name), cfg.selectionIdentity || vpn.selectionIdentity)
       }
     }
   }
@@ -238,7 +239,8 @@ Panel {
       validated.filePath,
       effectiveName,
       importPersistent,
-      strings.t("panel.importingAction").arg(displayName)
+      strings.t("panel.importingAction").arg(displayName),
+      vpn.selectionIdentity
     )
     if (ok) {
       closeImportForm()
@@ -260,13 +262,21 @@ Panel {
     target: vpn
     function onSessionsChanged() { root.ensureCursor() }
     function onConfigsChanged() { root.ensureCursor() }
+    function onSelectionChanged() {
+      root.pendingRemoveProfile = null
+      root.importFormOpen = false
+      root.importFormError = ""
+      root.cursorActive = false
+      root.ensureCursor()
+    }
     function onFilePicked(filePath) {
       var derived = Model.deriveProfileName(filePath)
       vpn.importConfig(
         filePath,
         derived,
         true,
-        strings.t("panel.importingAction").arg(derived || filePath)
+        strings.t("panel.importingAction").arg(derived || filePath),
+        vpn.selectionIdentity
       )
     }
     function onFilePickerUnavailable() {
@@ -370,7 +380,7 @@ Panel {
           var cfg = root.selectedProfile()
           if (cfg && !root.isProfileActive(cfg) && vpn.configsAvailable && vpn.sessionsAvailable
               && vpn.capabilities.removeConfig && !vpn.busy) {
-            root.pendingRemoveProfile = cfg
+            root.pendingRemoveProfile = Model.openRemoveConfirm({ selectionIdentity: vpn.selectionIdentity }, cfg)
           }
           return
         }
@@ -378,7 +388,8 @@ Panel {
         if (ses) {
           vpn.disconnectSession(
             ses.path,
-            strings.t("panel.disconnectingAction").arg(ses.configName)
+            strings.t("panel.disconnectingAction").arg(ses.configName),
+            ses.selectionIdentity || vpn.selectionIdentity
           )
         }
       }
@@ -392,7 +403,8 @@ Panel {
           if (rs && vpn.capabilities.restart) {
             vpn.restartSession(
               rs.path,
-              strings.t("panel.restartingAction").arg(rs.configName)
+              strings.t("panel.restartingAction").arg(rs.configName),
+              rs.selectionIdentity || vpn.selectionIdentity
             )
           }
         } else if (t === "p" || t === "P") {
@@ -409,7 +421,8 @@ Panel {
           if (ds) {
             vpn.disconnectSession(
               ds.path,
-              strings.t("panel.disconnectingAction").arg(ds.configName)
+              strings.t("panel.disconnectingAction").arg(ds.configName),
+              ds.selectionIdentity || vpn.selectionIdentity
             )
           }
         } else if (t === "o" || t === "O") {
@@ -774,7 +787,8 @@ Panel {
           if (target) {
             vpn.removeConfig(
               target.path,
-              strings.t("panel.removingAction").arg(target.name)
+              strings.t("panel.removingAction").arg(target.name),
+              target.selectionIdentity || vpn.selectionIdentity
             )
           }
         }
@@ -924,7 +938,8 @@ Panel {
             if (!sRow.session) return
             vpn.restartSession(
               sRow.session.path,
-              strings.t("panel.restartingAction").arg(sRow.session.configName)
+              strings.t("panel.restartingAction").arg(sRow.session.configName),
+              sRow.session.selectionIdentity || vpn.selectionIdentity
             )
           }
         }
@@ -940,7 +955,8 @@ Panel {
             if (!sRow.session) return
             vpn.disconnectSession(
               sRow.session.path,
-              strings.t("panel.disconnectingAction").arg(sRow.session.configName)
+              strings.t("panel.disconnectingAction").arg(sRow.session.configName),
+              sRow.session.selectionIdentity || vpn.selectionIdentity
             )
           }
         }
@@ -978,7 +994,8 @@ Panel {
         if (pRow.profile && pRow.isValid) {
           vpn.connectProfile(
             pRow.profile.path,
-            strings.t("panel.connectingAction").arg(pRow.profile.name)
+            strings.t("panel.connectingAction").arg(pRow.profile.name),
+            pRow.profile.selectionIdentity || vpn.selectionIdentity
           )
         }
       }
@@ -1077,7 +1094,7 @@ Panel {
         enabled: vpn.configsAvailable && vpn.sessionsAvailable && !vpn.busy
         onClicked: {
           if (pRow.profile) {
-            root.pendingRemoveProfile = pRow.profile
+            root.pendingRemoveProfile = Model.openRemoveConfirm({ selectionIdentity: vpn.selectionIdentity }, pRow.profile)
           }
         }
       }

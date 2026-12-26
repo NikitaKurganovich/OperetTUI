@@ -48,7 +48,13 @@ function opaqueId(value) {
   return value
 }
 
-function normalizeConfig(raw) {
+function selectionId(value) {
+  if (typeof value !== "string" || value.trim() === "" || value.charAt(0) === "-") return ""
+  if (/[\u0000-\u001F\u007F]/.test(value)) return ""
+  return value
+}
+
+function normalizeConfig(raw, selectionIdentity) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
   var path = opaqueId(raw.path)
   if (!path) return null
@@ -61,11 +67,12 @@ function normalizeConfig(raw) {
     valid: raw.valid !== false,
     lastUsed: clampString(raw.last_used, 64),
     lastUsedTstamp: toSafeNumber(raw.last_used_tstamp),
-    imported: clampString(raw.imported, 64)
+    imported: clampString(raw.imported, 64),
+    selectionIdentity: selectionId(selectionIdentity)
   }
 }
 
-function normalizeSession(raw) {
+function normalizeSession(raw, selectionIdentity) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
   var path = opaqueId(raw.path)
   if (!path) return null
@@ -79,7 +86,8 @@ function normalizeSession(raw) {
     statusKind: clampString(raw.status_kind, 32) || "Unknown",
     pid: raw.pid !== null && raw.pid !== undefined ? Math.floor(toSafeNumber(raw.pid)) : 0,
     owner: clampString(raw.owner, 64),
-    created: clampString(raw.created, 64)
+    created: clampString(raw.created, 64),
+    selectionIdentity: selectionId(selectionIdentity)
   }
 }
 
@@ -168,12 +176,62 @@ function validateImportInput(filePath, name) {
   }
 }
 
-function buildImportArgs(filePath, name, persistent) {
+function parseErrorPayload(rawStderr, rawStdout) {
+  var code = ""
+  var message = ""
+  var trimmed = typeof rawStderr === "string" ? rawStderr.trim() : ""
+  if (trimmed !== "") {
+    try {
+      var parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        code = typeof parsed.code === "string" ? clampString(parsed.code, 64) : ""
+        message = parsed.error ? clampString(parsed.error, 200) : ""
+      }
+    } catch (e) {}
+  }
+  if (!message) {
+    message = clampString(rawStderr || rawStdout, 200)
+  }
+  return {
+    code: code,
+    message: message,
+    staleSelection: code === "stale_selection"
+  }
+}
+
+function buildConnectArgs(configId, selectionIdentity) {
+  var sel = selectionId(selectionIdentity)
+  if (!sel) return { ok: false, error: "Missing active backend selection" }
+  var id = opaqueId(configId)
+  if (!id) return { ok: false, error: "Invalid profile target" }
+  return {
+    ok: true,
+    args: ["connect", "--selection", sel, "--id", id, "--json"]
+  }
+}
+
+function buildSessionActionArgs(action, sessionId, selectionIdentity) {
+  if (action !== "disconnect" && action !== "pause" && action !== "resume" && action !== "restart") {
+    return { ok: false, error: "Invalid session action" }
+  }
+  var sel = selectionId(selectionIdentity)
+  if (!sel) return { ok: false, error: "Missing active backend selection" }
+  var id = opaqueId(sessionId)
+  if (!id) return { ok: false, error: "Invalid session target" }
+  return {
+    ok: true,
+    args: [action, "--selection", sel, "--id", id, "--json"]
+  }
+}
+
+function buildImportArgs(filePath, name, persistent, selectionIdentity) {
+  var sel = selectionId(selectionIdentity)
+  if (!sel) return { ok: false, error: "Missing active backend selection" }
   var validated = validateImportInput(filePath, name)
   if (!validated.ok) {
     return validated
   }
-  var args = ["config", "import", validated.filePath]
+  var args = ["config", "import", validated.filePath, "--selection", sel]
   if (validated.name !== "") {
     args.push("--name")
     args.push(validated.name)
@@ -190,12 +248,14 @@ function buildImportArgs(filePath, name, persistent) {
   }
 }
 
-function buildRemoveArgs(configTarget) {
+function buildRemoveArgs(configTarget, selectionIdentity) {
+  var sel = selectionId(selectionIdentity)
+  if (!sel) return { ok: false, error: "Missing active backend selection" }
   var id = opaqueId(configTarget)
   if (!id) return { ok: false, error: "Invalid profile target" }
   return {
     ok: true,
-    args: ["config", "remove", id, "--json"]
+    args: ["config", "remove", "--selection", sel, "--id", id, "--json"]
   }
 }
 
@@ -218,10 +278,12 @@ function parseStatusPayload(raw) {
     return { ok: false, error: "Malformed status payload" }
   }
 
+  var selectionIdentity = selectionId(parsed.selection_identity)
+
   var rawConfigs = Array.isArray(parsed.configs) ? parsed.configs : []
   var configs = []
   for (var i = 0; i < rawConfigs.length && configs.length < MAX_ITEMS; i++) {
-    var cfg = normalizeConfig(rawConfigs[i])
+    var cfg = normalizeConfig(rawConfigs[i], selectionIdentity)
     if (cfg) configs.push(cfg)
   }
 
@@ -230,7 +292,7 @@ function parseStatusPayload(raw) {
   var connectedCount = 0
   var pausedCount = 0
   for (var j = 0; j < rawSessions.length && sessions.length < MAX_ITEMS; j++) {
-    var ses = normalizeSession(rawSessions[j])
+    var ses = normalizeSession(rawSessions[j], selectionIdentity)
     if (ses) {
       sessions.push(ses)
       if (ses.statusKind === "Connected") connectedCount += 1
@@ -271,6 +333,7 @@ function parseStatusPayload(raw) {
       sessionsAvailable: sessionsAvailable,
       version: clampString(parsed.version, 128),
       backend: clampString(parsed.backend, 64),
+      selectionIdentity: selectionIdentity,
       capabilities: normalizeCapabilities(parsed.capabilities),
       configs: configs,
       sessions: sessions,
@@ -305,28 +368,40 @@ function formatBytes(bytes, formatNumberFn) {
 
 function pickQuickToggleAction(state) {
   if (!state || state.configsAvailable === false || state.sessionsAvailable === false) return null
+  var sel = selectionId(state.selectionIdentity)
+  if (!sel) return null
   var sessions = state && Array.isArray(state.sessions) ? state.sessions : []
   var configs = state && Array.isArray(state.configs) ? state.configs : []
 
   for (var i = 0; i < sessions.length; i++) {
     var s = sessions[i]
+    if (s.selectionIdentity && s.selectionIdentity !== sel) continue
     if (opaqueId(s.path) && (s.statusKind === "Connected" || s.statusKind === "Connecting" || s.statusKind === "AuthRequired")) {
+      var discArgs = buildSessionActionArgs("disconnect", s.path, sel)
+      if (!discArgs.ok) return null
       return {
         kind: "disconnect",
         target: s.path,
-        label: s.configName
+        label: s.configName,
+        selectionIdentity: sel,
+        args: discArgs.args
       }
     }
   }
 
   for (var j = 0; j < sessions.length; j++) {
     var p = sessions[j]
+    if (p.selectionIdentity && p.selectionIdentity !== sel) continue
     if (p.statusKind === "Paused") {
       if (!opaqueId(p.path) || (state.capabilities && !state.capabilities.pauseResume)) return null
+      var resArgs = buildSessionActionArgs("resume", p.path, sel)
+      if (!resArgs.ok) return null
       return {
         kind: "resume",
         target: p.path,
-        label: p.configName
+        label: p.configName,
+        selectionIdentity: sel,
+        args: resArgs.args
       }
     }
   }
@@ -334,6 +409,7 @@ function pickQuickToggleAction(state) {
   var best = null
   for (var k = 0; k < configs.length; k++) {
     var c = configs[k]
+    if (c.selectionIdentity && c.selectionIdentity !== sel) continue
     if (!opaqueId(c.path) || c.valid === false) continue
     if (!best || toSafeNumber(c.lastUsedTstamp) > toSafeNumber(best.lastUsedTstamp)) {
       best = c
@@ -341,14 +417,257 @@ function pickQuickToggleAction(state) {
   }
 
   if (best) {
+    var connArgs = buildConnectArgs(best.path, sel)
+    if (!connArgs.ok) return null
     return {
       kind: "connect",
       target: best.path,
-      label: best.name
+      label: best.name,
+      selectionIdentity: sel,
+      args: connArgs.args
     }
   }
 
   return null
+}
+
+function createInitialState() {
+  return {
+    installed: true,
+    refreshing: false,
+    configsAvailable: false,
+    sessionsAvailable: false,
+    version: "",
+    backend: "",
+    selectionIdentity: "",
+    capabilities: normalizeCapabilities({}),
+    configs: [],
+    sessions: [],
+    stats: Object.create(null),
+    connectedCount: 0,
+    pausedCount: 0,
+    lastError: "",
+    pollGeneration: 0,
+    activePollGen: 0,
+    pendingConfirm: null
+  }
+}
+
+function cloneState(state) {
+  return {
+    installed: state.installed,
+    refreshing: state.refreshing,
+    configsAvailable: state.configsAvailable,
+    sessionsAvailable: state.sessionsAvailable,
+    version: state.version,
+    backend: state.backend,
+    selectionIdentity: state.selectionIdentity,
+    capabilities: state.capabilities,
+    configs: state.configs,
+    sessions: state.sessions,
+    stats: state.stats,
+    connectedCount: state.connectedCount,
+    pausedCount: state.pausedCount,
+    lastError: state.lastError,
+    pollGeneration: state.pollGeneration,
+    activePollGen: state.activePollGen,
+    pendingConfirm: state.pendingConfirm
+  }
+}
+
+function hasProfile(items, path) {
+  if (!Array.isArray(items)) return false
+  for (var i = 0; i < items.length; i++) {
+    if (items[i] && items[i].path === path) return true
+  }
+  return false
+}
+
+function isProfileActiveInSessions(sessions, configName) {
+  if (!Array.isArray(sessions)) return false
+  for (var i = 0; i < sessions.length; i++) {
+    if (sessions[i] && sessions[i].configName === configName) return true
+  }
+  return false
+}
+
+function beginPoll(state) {
+  var next = cloneState(state)
+  var nextGen = (state.pollGeneration || 0) + 1
+  next.pollGeneration = nextGen
+  next.activePollGen = nextGen
+  next.refreshing = true
+  return next
+}
+
+function applyStatusResponse(state, rawStdout, rawStderr, exitCode, responsePollGen) {
+  if (responsePollGen !== undefined && responsePollGen !== state.activePollGen) {
+    return { applied: false, stalePoll: true, selectionChanged: false, state: state }
+  }
+
+  var next = cloneState(state)
+  next.refreshing = false
+  next.configsAvailable = false
+  next.sessionsAvailable = false
+
+  if (exitCode !== 0) {
+    var parsedErr = parseErrorPayload(rawStderr, rawStdout)
+    if (/not found/i.test(parsedErr.message) && /operettui/i.test(parsedErr.message)) {
+      next.installed = false
+    }
+    next.lastError = parsedErr.message || "Status command failed"
+    next.pendingConfirm = null
+    return {
+      applied: true,
+      stalePoll: false,
+      selectionChanged: false,
+      errorCode: parsedErr.code,
+      state: next
+    }
+  }
+
+  var parsed = parseStatusPayload(rawStdout)
+  if (!parsed.ok) {
+    next.lastError = parsed.error
+    next.pendingConfirm = null
+    return { applied: true, stalePoll: false, selectionChanged: false, state: next }
+  }
+
+  var data = parsed.data
+  var selChanged = state.selectionIdentity !== "" && data.selectionIdentity !== state.selectionIdentity
+  next.installed = true
+  next.version = data.version
+  next.backend = data.backend
+  next.selectionIdentity = data.selectionIdentity
+  next.capabilities = data.capabilities
+  next.configs = data.configs
+  next.sessions = data.sessions
+  next.stats = data.stats
+  next.connectedCount = data.connectedCount
+  next.pausedCount = data.pausedCount
+  next.configsAvailable = data.configsAvailable
+  next.sessionsAvailable = data.sessionsAvailable
+  next.lastError = data.errors.length > 0 ? data.errors[0] : ""
+
+  if (selChanged) {
+    next.pendingConfirm = null
+  } else if (next.pendingConfirm) {
+    if (!next.configsAvailable || !next.sessionsAvailable
+        || next.pendingConfirm.selectionIdentity !== next.selectionIdentity
+        || !hasProfile(next.configs, next.pendingConfirm.path)
+        || isProfileActiveInSessions(next.sessions, next.pendingConfirm.name)) {
+      next.pendingConfirm = null
+    }
+  }
+
+  return { applied: true, stalePoll: false, selectionChanged: selChanged, state: next }
+}
+
+function openRemoveConfirm(state, profile) {
+  if (!profile || !opaqueId(profile.path)) return null
+  var sel = selectionId(profile.selectionIdentity || (state ? state.selectionIdentity : ""))
+  if (!sel) return null
+  return {
+    kind: "remove",
+    path: profile.path,
+    name: profile.name,
+    selectionIdentity: sel
+  }
+}
+
+function validatePendingConfirm(state, pendingConfirm) {
+  if (!pendingConfirm) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "No pending confirmation" }
+  }
+  var sel = selectionId(state ? state.selectionIdentity : "")
+  if (!sel || pendingConfirm.selectionIdentity !== sel) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "Backend selection changed" }
+  }
+  if (!state.configsAvailable || !state.sessionsAvailable) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "Inventory unavailable" }
+  }
+  if (state.capabilities && !state.capabilities.removeConfig) {
+    return { ok: false, stale: false, shouldRefresh: false, error: "Remove not supported" }
+  }
+  if (!hasProfile(state.configs, pendingConfirm.path) || isProfileActiveInSessions(state.sessions, pendingConfirm.name)) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "Profile state changed" }
+  }
+  var built = buildRemoveArgs(pendingConfirm.path, sel)
+  if (!built.ok) {
+    return { ok: false, stale: false, shouldRefresh: false, error: built.error }
+  }
+  return { ok: true, args: built.args, stale: false, shouldRefresh: false }
+}
+
+function validateRowAction(state, kind, row) {
+  if (!row) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "Missing target row" }
+  }
+  var sel = selectionId(state ? state.selectionIdentity : "")
+  var rowSel = selectionId(row.selectionIdentity || sel)
+  if (!sel || rowSel !== sel) {
+    return { ok: false, stale: true, shouldRefresh: true, error: "Backend selection changed" }
+  }
+  if (kind === "connect") {
+    if (!state.configsAvailable || !hasProfile(state.configs, row.path)) {
+      return { ok: false, stale: true, shouldRefresh: true, error: "Profile unavailable" }
+    }
+    if (row.valid === false) {
+      return { ok: false, stale: false, shouldRefresh: false, error: "Profile is invalid" }
+    }
+    var conn = buildConnectArgs(row.path, sel)
+    return conn.ok
+      ? { ok: true, args: conn.args, stale: false, shouldRefresh: false }
+      : { ok: false, stale: false, shouldRefresh: false, error: conn.error }
+  }
+  if (kind === "disconnect" || kind === "pause" || kind === "resume" || kind === "restart") {
+    if (!state.sessionsAvailable || !hasProfile(state.sessions, row.path)) {
+      return { ok: false, stale: true, shouldRefresh: true, error: "Session unavailable" }
+    }
+    if ((kind === "pause" || kind === "resume") && state.capabilities && !state.capabilities.pauseResume) {
+      return { ok: false, stale: false, shouldRefresh: false, error: "Pause/resume not supported" }
+    }
+    if (kind === "restart" && state.capabilities && !state.capabilities.restart) {
+      return { ok: false, stale: false, shouldRefresh: false, error: "Restart not supported" }
+    }
+    var ses = buildSessionActionArgs(kind, row.path, sel)
+    return ses.ok
+      ? { ok: true, args: ses.args, stale: false, shouldRefresh: false }
+      : { ok: false, stale: false, shouldRefresh: false, error: ses.error }
+  }
+  return { ok: false, stale: false, shouldRefresh: false, error: "Unknown action" }
+}
+
+function applyActionResponse(state, rawStdout, rawStderr, exitCode) {
+  var next = cloneState(state)
+  if (exitCode === 0) {
+    next.lastError = ""
+    return { ok: true, stale: false, shouldRefresh: false, error: "", code: "", state: next }
+  }
+  var parsedErr = parseErrorPayload(rawStderr, rawStdout)
+  if (parsedErr.staleSelection) {
+    next.configsAvailable = false
+    next.sessionsAvailable = false
+    next.pendingConfirm = null
+    next.lastError = parsedErr.message || "Backend selection changed"
+    return {
+      ok: false,
+      stale: true,
+      shouldRefresh: true,
+      error: next.lastError,
+      code: parsedErr.code,
+      state: next
+    }
+  }
+  next.lastError = parsedErr.message || "Action failed"
+  return {
+    ok: false,
+    stale: false,
+    shouldRefresh: false,
+    error: next.lastError,
+    code: parsedErr.code,
+    state: next
+  }
 }
 
 function summarizeTooltip(state, labels) {

@@ -383,6 +383,7 @@ pub struct App {
     last_refresh: Option<Instant>,
     last_error: Option<String>,
     toast: Option<Toast>,
+    selection_changed: Option<String>,
     capabilities: BackendCapabilities,
     import_paths: Arc<dyn ImportPathPort>,
 }
@@ -422,6 +423,7 @@ impl App {
             last_refresh: None,
             last_error: None,
             toast: None,
+            selection_changed: None,
             capabilities: BackendCapabilities::permissive(),
             import_paths: Arc::new(NullImportPaths),
         }
@@ -615,6 +617,27 @@ impl App {
         self.toast.as_ref()
     }
 
+    /// Returns the restart prompt message when the active backend configuration changed or broke.
+    #[must_use]
+    pub fn selection_changed(&self) -> Option<&str> {
+        self.selection_changed.as_deref()
+    }
+
+    /// Stops polling/log tracking, clears pending modals/actions, and records a restart prompt.
+    pub fn mark_selection_changed(&mut self, message: String, now: Instant) -> Vec<BackendCommand> {
+        self.selection_changed = Some(message.clone());
+        self.confirm = None;
+        self.import_modal = None;
+        self.show_help = false;
+        self.pending_refresh = false;
+        self.refresh_in_flight = false;
+        self.action_in_flight = None;
+        self.active_log_session = None;
+        self.last_error = Some(message.clone());
+        self.set_toast(message, ToastLevel::Error, now);
+        vec![BackendCommand::AttachLogs { session_id: None }]
+    }
+
     /// Returns the index of the currently selected configuration profile, if any.
     #[must_use]
     pub fn selected_config_index(&self) -> Option<usize> {
@@ -665,6 +688,13 @@ impl App {
 
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.request_quit();
+            return Vec::new();
+        }
+
+        if self.selection_changed.is_some() {
+            if key.code == KeyCode::Char('q') {
+                self.request_quit();
+            }
             return Vec::new();
         }
 
@@ -777,6 +807,9 @@ impl App {
         event: BackendEvent,
         now: Instant,
     ) -> Vec<BackendCommand> {
+        if self.selection_changed.is_some() {
+            return Vec::new();
+        }
         match event {
             BackendEvent::VersionLoaded(res) => {
                 match res {
@@ -876,6 +909,9 @@ impl App {
 
     /// Advances periodic background polling when no refresh is currently in flight.
     pub fn tick(&mut self, now: Instant) -> Vec<BackendCommand> {
+        if self.selection_changed.is_some() {
+            return Vec::new();
+        }
         self.expire_toast(now);
         self.request_refresh()
     }
@@ -2118,5 +2154,77 @@ mod tests {
                 config_name: "Beta".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn mark_selection_changed_stops_state_and_blocks_non_quit_events() {
+        let mut app = App::new();
+        let now = Instant::now();
+        app.set_confirm(Some(ConfirmAction::RemoveConfig {
+            config_id: ConfigId::new("/cfg/a"),
+            config_name: "Alpha".to_string(),
+            has_active_session: false,
+        }));
+        app.set_import_modal(Some(ImportModal::default()));
+        app.set_show_help(true);
+        app.active_log_session = Some(SessionId::new("/ses/1"));
+        app.refresh_in_flight = true;
+        app.pending_refresh = true;
+        app.action_in_flight = Some("Starting...".to_string());
+
+        let msg = "Active backend changed to `other`. Restart OperetTUI.".to_string();
+        let cmds = app.mark_selection_changed(msg.clone(), now);
+        assert_eq!(cmds, vec![BackendCommand::AttachLogs { session_id: None }]);
+        assert_eq!(app.selection_changed(), Some(msg.as_str()));
+        assert!(app.confirm().is_none());
+        assert!(app.import_modal().is_none());
+        assert!(!app.show_help());
+        assert!(app.active_log_session().is_none());
+        assert!(!app.refresh_in_flight());
+        assert!(!app.pending_refresh);
+        assert!(app.action_in_flight().is_none());
+        assert_eq!(app.last_error(), Some(msg.as_str()));
+        assert_eq!(
+            app.toast().map(|t| (t.message.as_str(), t.level)),
+            Some((msg.as_str(), ToastLevel::Error))
+        );
+
+        // tick() returns empty
+        assert_eq!(app.tick(now), Vec::<BackendCommand>::new());
+
+        // apply_backend_event() returns empty and does not mutate backend_version
+        let event_cmds =
+            app.apply_backend_event(BackendEvent::VersionLoaded(Ok("v99".to_string())), now);
+        assert_eq!(event_cmds, Vec::<BackendCommand>::new());
+        assert!(app.version().is_none());
+
+        // Non-quit keys are ignored
+        for code in [
+            KeyCode::Char('r'),
+            KeyCode::Enter,
+            KeyCode::Char('a'),
+            KeyCode::Char('d'),
+            KeyCode::Char('p'),
+            KeyCode::Char('?'),
+        ] {
+            assert_eq!(app.handle_key(press(code)), Vec::<BackendCommand>::new());
+            assert!(!app.should_quit());
+        }
+
+        // 'q' requests quit
+        assert_eq!(
+            app.handle_key(press(KeyCode::Char('q'))),
+            Vec::<BackendCommand>::new()
+        );
+        assert!(app.should_quit());
+
+        // Ctrl+C also requests quit
+        let mut app2 = App::new();
+        let _ = app2.mark_selection_changed("changed".to_string(), now);
+        assert_eq!(
+            app2.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Vec::<BackendCommand>::new()
+        );
+        assert!(app2.should_quit());
     }
 }
