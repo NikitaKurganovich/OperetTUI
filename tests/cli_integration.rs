@@ -2471,11 +2471,11 @@ async fn log_stream_graceful_sigterm_cleanup_and_forced_kill_fallback() {
         "fake_log_graceful",
         &format!(
             r#"#!/bin/sh
-trap 'printf "done\n" > "{marker}"; exit 0' TERM
+trap 'kill "$sleep_pid" 2>/dev/null || true; printf "done\n" > "{marker}"; exit 0' TERM
 printf '%s\n' "$$"
-while true; do
-  sleep 1
-done
+sleep 30 &
+sleep_pid=$!
+wait "$sleep_pid"
 "#,
             marker = marker.display()
         ),
@@ -2532,6 +2532,7 @@ fn logs_follow_separates_stderr_and_handles_sigterm_flood_startup_and_hangup() {
     let home_dir = dir.path().join("home");
     let xdg_dir = dir.path().join("xdg");
     let marker = dir.path().join("term_cleanup");
+    let sessions_ready = dir.path().join("sessions_ready");
     fs::create_dir_all(&home_dir).expect("home");
     fs::create_dir_all(&xdg_dir).expect("xdg");
 
@@ -2547,6 +2548,7 @@ case "$cmd" in
     printf 'OpenVPN3/Linux v27.2 (openvpn3)\n'
     ;;
   sessions-list)
+    printf 'ready\n' > "{sessions_ready}"
     exec sleep 30
     ;;
   log)
@@ -2564,11 +2566,11 @@ case "$cmd" in
         done
         ;;
       graceful)
-        trap 'printf "cleaned\n" > "{marker}"; exit 0' TERM
+        trap 'kill "$sleep_pid" 2>/dev/null || true; printf "cleaned\n" > "{marker}"; exit 0' TERM
         printf '%s\n' "$$"
-        while true; do
-          sleep 1
-        done
+        sleep 30 &
+        sleep_pid=$!
+        wait "$sleep_pid"
         ;;
       quiet)
         printf '%s\n' "$$"
@@ -2584,7 +2586,8 @@ case "$cmd" in
     ;;
 esac
 "#,
-            marker = marker.display()
+            marker = marker.display(),
+            sessions_ready = sessions_ready.display()
         ),
     );
     let configured = configure_fake_openvpn3(&home_dir, &xdg_dir, &script);
@@ -2657,7 +2660,14 @@ esac
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn startup");
-    thread::sleep(Duration::from_millis(150));
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sessions_ready.exists() {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "sessions-list did not start within 5s"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         StdCommand::new("kill")
             .args(["-TERM", &startup.id().to_string()])

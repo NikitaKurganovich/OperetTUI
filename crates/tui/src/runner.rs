@@ -1102,7 +1102,7 @@ mod tests {
             crate::key::KeyCode::Enter,
             crate::key::KeyModifiers::NONE,
         ));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(
             app.import_modal()
                 .and_then(|m| m.validation_error.as_deref())

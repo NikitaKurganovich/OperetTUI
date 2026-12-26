@@ -280,16 +280,18 @@ pub trait LogOutputSink {
 pub struct SyncLogSink<W>(pub W);
 
 impl<W: Write> LogOutputSink for SyncLogSink<W> {
-    async fn write_line(&mut self, line: &str) -> Result<bool> {
-        match writeln!(self.0, "{line}").and_then(|()| self.0.flush()) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
-            Err(err) => Err(Error::Io(err)),
-        }
+    fn write_line(&mut self, line: &str) -> impl Future<Output = Result<bool>> {
+        std::future::ready(
+            match writeln!(self.0, "{line}").and_then(|()| self.0.flush()) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+                Err(err) => Err(Error::Io(err)),
+            },
+        )
     }
 
-    async fn closed(&mut self) {
-        std::future::pending::<()>().await;
+    fn closed(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
     }
 }
 
@@ -2272,7 +2274,7 @@ mod tests {
             .expect("startup cancellation must not hang")
             .expect("cancel returns Ok");
             assert_eq!(exit, FollowExit::Cancelled(CancelSignal::SigTerm));
-            assert!(sink.0.is_empty());
+            assert_eq!(sink.0, Vec::<u8>::new());
         }
     }
 
