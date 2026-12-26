@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -9,13 +11,67 @@ use crate::domain::{
 };
 use crate::error::Result;
 
+/// Asynchronous graceful-shutdown future for a [`LogStream`].
+pub type LogShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+type LogShutdownFn = Box<dyn FnOnce() -> LogShutdownFuture + Send + 'static>;
+
 /// Platform-neutral live log stream. Clean termination ends the stream.
 /// A transport or backend failure emits a final error before termination.
 ///
-/// Concrete adapters own their transport (Tokio channel + reader task in the
-/// Linux adapter) behind this boxed stream; dropping the stream must cancel
-/// the underlying process/task (the Linux adapter retains `kill_on_drop`).
-pub type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send + 'static>>;
+/// Call [`LogStream::shutdown`] to terminate the underlying transport
+/// gracefully and await its exit (with any backend-specific forced-kill
+/// fallback). Dropping a stream without calling `shutdown` still initiates
+/// cleanup of the underlying process/task.
+pub struct LogStream {
+    inner: Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send + 'static>>,
+    shutdown: Option<LogShutdownFn>,
+}
+
+impl LogStream {
+    /// Wraps any log stream without an extra async shutdown step.
+    #[must_use]
+    pub fn new<S>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<LogEntry>> + Send + 'static,
+    {
+        Self {
+            inner: Box::pin(stream),
+            shutdown: None,
+        }
+    }
+
+    /// Wraps a log stream together with an async graceful-shutdown hook.
+    #[must_use]
+    pub fn with_shutdown<S, F, Fut>(stream: S, shutdown: F) -> Self
+    where
+        S: Stream<Item = Result<LogEntry>> + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            inner: Box::pin(stream),
+            shutdown: Some(Box::new(move || Box::pin(shutdown()))),
+        }
+    }
+
+    /// Requests graceful shutdown of the underlying transport and awaits its exit.
+    pub async fn shutdown(self) {
+        let Self { inner, shutdown } = self;
+        drop(inner);
+        if let Some(shutdown) = shutdown {
+            shutdown().await;
+        }
+    }
+}
+
+impl Stream for LogStream {
+    type Item = Result<LogEntry>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
 
 /// Abstraction over VPN backend operations (Linux CLI adapter now; cross-platform backends later).
 #[async_trait]

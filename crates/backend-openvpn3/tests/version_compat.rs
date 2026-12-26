@@ -2,9 +2,10 @@ use operettui_backend_openvpn3::cli_backend::is_unsupported_flag_error;
 use operettui_backend_openvpn3::error::Error as ProcessError;
 use operettui_backend_openvpn3::parser::{
     parse_config_import_output, parse_configs_json, parse_configs_text, parse_help_flags,
-    parse_session_stats_json, parse_session_stats_text, parse_sessions_list, parse_version_details,
+    parse_log_line, parse_session_stats_json, parse_session_stats_text, parse_sessions_list,
+    parse_version_details,
 };
-use operettui_core::domain::SessionStatusKind;
+use operettui_core::domain::{LogLevel, SessionStatusKind};
 use operettui_core::error::Error;
 
 const V27_2_VERSION: &str = include_str!("fixtures/v27_2/version.txt");
@@ -20,6 +21,7 @@ const V27_2_HELP_IMPORT: &str = include_str!("fixtures/v27_2/help_config_import.
 const V27_2_HELP_MANAGE: &str = include_str!("fixtures/v27_2/help_config_manage.txt");
 const V27_2_HELP_REMOVE: &str = include_str!("fixtures/v27_2/help_config_remove.txt");
 const V27_2_HELP_SESSION_MANAGE: &str = include_str!("fixtures/v27_2/help_session_manage.txt");
+const V27_2_LOG_STREAM: &str = include_str!("fixtures/v27_2/log_stream.txt");
 const V27_2_HELP_LOG: &str = include_str!("fixtures/v27_2/help_log.txt");
 
 const V21_VERSION: &str = include_str!("fixtures/v21/version.txt");
@@ -125,6 +127,28 @@ fn parses_v27_2_fixtures_accurately() {
     assert_eq!(
         parse_config_import_output(V27_2_IMPORT).expect("v27.2 config-import"),
         "/net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d"
+    );
+
+    let log_levels: Vec<LogLevel> = V27_2_LOG_STREAM
+        .lines()
+        .map(|line| parse_log_line(line).level)
+        .collect();
+    assert_eq!(
+        log_levels,
+        vec![
+            LogLevel::Plain,
+            LogLevel::Status,
+            LogLevel::Info,
+            LogLevel::Info,
+            LogLevel::Debug,
+            LogLevel::Debug,
+            LogLevel::Debug,
+            LogLevel::Warn,
+            LogLevel::Error,
+            LogLevel::Error,
+            LogLevel::Error,
+            LogLevel::Error,
+        ]
     );
 }
 

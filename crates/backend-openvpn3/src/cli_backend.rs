@@ -6,16 +6,15 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::Stream;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Error as ProcessError, Result as ProcessResult};
 use crate::parser::{
@@ -48,22 +47,136 @@ pub fn expand_tilde_path(path: &Path) -> PathBuf {
 
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_CHANNEL_CAPACITY: usize = 256;
+const MAX_LOG_STDERR_BYTES: usize = 8 * 1024;
 
-/// Linux log stream owning the Tokio channel receiver and reader task.
+type StopSignal = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
+fn signal_stop(stop_tx: &StopSignal) {
+    let tx = stop_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(tx) = tx {
+        let _ = tx.send(());
+    }
+}
+
+fn append_stderr_line(buf: &mut String, truncated: &mut bool, line: &str) {
+    const MARKER: &str = "\n... (stderr truncated)";
+    if *truncated {
+        return;
+    }
+    let sep_len = usize::from(!buf.is_empty());
+    if buf.len() + sep_len + line.len() > MAX_LOG_STDERR_BYTES {
+        let remaining = MAX_LOG_STDERR_BYTES.saturating_sub(buf.len() + sep_len);
+        if remaining > 0 {
+            if sep_len == 1 {
+                buf.push('\n');
+            }
+            let mut end = remaining.min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&line[..end]);
+        }
+        buf.push_str(MARKER);
+        *truncated = true;
+        return;
+    }
+    if sep_len == 1 {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+}
+
+async fn drain_and_wait_child(
+    child: &mut Child,
+    mut stdout_lines: Option<tokio::io::Lines<BufReader<ChildStdout>>>,
+    mut stderr_lines: Option<tokio::io::Lines<BufReader<ChildStderr>>>,
+) {
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                let _ = status;
+                return;
+            }
+            res = async {
+                match stdout_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if stdout_lines.is_some() => {
+                if !matches!(res, Ok(Some(_))) {
+                    stdout_lines = None;
+                }
+            }
+            res = async {
+                match stderr_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if stderr_lines.is_some() => {
+                if !matches!(res, Ok(Some(_))) {
+                    stderr_lines = None;
+                }
+            }
+        }
+    }
+}
+
+async fn graceful_terminate_child(
+    child: &mut Child,
+    stdout_lines: Option<tokio::io::Lines<BufReader<ChildStdout>>>,
+    stderr_lines: Option<tokio::io::Lines<BufReader<ChildStderr>>>,
+    timeout: Duration,
+) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    #[cfg(unix)]
+    if let Some(raw_pid) = child.id()
+        && let Ok(pid_i32) = i32::try_from(raw_pid)
+        && let Some(pid) = rustix::process::Pid::from_raw(pid_i32)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+
+    if tokio::time::timeout(
+        timeout,
+        drain_and_wait_child(child, stdout_lines, stderr_lines),
+    )
+    .await
+    .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// Linux log stream owning the Tokio channel receiver and graceful-stop signal.
 ///
-/// Dropping it aborts the reader task; the child process was spawned with
-/// `kill_on_drop(true)`, so it is terminated as well.
+/// Dropping it signals the reader task to terminate `openvpn3 log` with
+/// `SIGTERM` (falling back to a forced kill after the configured timeout)
+/// without aborting the cleanup task. Calling [`LogStream::shutdown`] also
+/// awaits child exit.
 #[derive(Debug)]
 pub struct CliLogStream {
     rx: mpsc::Receiver<Result<LogEntry>>,
-    task: JoinHandle<()>,
+    stop_tx: StopSignal,
 }
 
 impl CliLogStream {
     #[must_use]
-    pub fn new(rx: mpsc::Receiver<Result<LogEntry>>, task: JoinHandle<()>) -> Self {
-        Self { rx, task }
+    pub fn new(rx: mpsc::Receiver<Result<LogEntry>>, stop_tx: StopSignal) -> Self {
+        Self { rx, stop_tx }
     }
 }
 
@@ -77,7 +190,7 @@ impl Stream for CliLogStream {
 
 impl Drop for CliLogStream {
     fn drop(&mut self) {
-        self.task.abort();
+        signal_stop(&self.stop_tx);
     }
 }
 
@@ -145,6 +258,7 @@ pub struct CliBackend {
     binary: PathBuf,
     query_timeout: Duration,
     action_timeout: Duration,
+    graceful_stop_timeout: Duration,
     observed: Arc<RwLock<ObservedFeatures>>,
 }
 
@@ -156,6 +270,7 @@ impl CliBackend {
             binary: binary.into(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             action_timeout: DEFAULT_ACTION_TIMEOUT,
+            graceful_stop_timeout: DEFAULT_GRACEFUL_STOP_TIMEOUT,
             observed: Arc::new(RwLock::new(ObservedFeatures::default())),
         }
     }
@@ -171,8 +286,16 @@ impl CliBackend {
             binary: binary.into(),
             query_timeout,
             action_timeout,
+            graceful_stop_timeout: DEFAULT_GRACEFUL_STOP_TIMEOUT,
             observed: Arc::new(RwLock::new(ObservedFeatures::default())),
         }
+    }
+
+    /// Overrides the bounded wait after `SIGTERM` before force-killing `openvpn3 log`.
+    #[must_use]
+    pub fn with_graceful_stop_timeout(mut self, timeout: Duration) -> Self {
+        self.graceful_stop_timeout = timeout;
+        self
     }
 
     fn read_observed<R>(&self, f: impl FnOnce(&ObservedFeatures) -> R) -> R {
@@ -547,13 +670,25 @@ impl VpnBackend for CliBackend {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, rx) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+        let stop_tx_shutdown = Arc::clone(&stop_tx);
+        let graceful_stop_timeout = self.graceful_stop_timeout;
 
         let task = tokio::spawn(async move {
             let mut stdout_lines = stdout.map(|out| BufReader::new(out).lines());
             let mut stderr_lines = stderr.map(|err| BufReader::new(err).lines());
+            let mut stderr_buf = String::new();
+            let mut stderr_truncated = false;
+            let mut stop_requested = false;
 
             while stdout_lines.is_some() || stderr_lines.is_some() {
                 tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => {
+                        stop_requested = true;
+                        break;
+                    }
                     res = async {
                         match stdout_lines.as_mut() {
                             Some(reader) => reader.next_line().await,
@@ -562,13 +697,27 @@ impl VpnBackend for CliBackend {
                     }, if stdout_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
-                                    return;
+                                let entry = parse_log_line(&line);
+                                let stop_or_closed = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_rx => true,
+                                    send_res = tx.send(Ok(entry)) => send_res.is_err(),
+                                };
+                                if stop_or_closed {
+                                    stop_requested = true;
+                                    break;
                                 }
                             }
                             Ok(None) => stdout_lines = None,
                             Err(err) => {
                                 let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                graceful_terminate_child(
+                                    &mut child,
+                                    stdout_lines,
+                                    stderr_lines,
+                                    graceful_stop_timeout,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -581,13 +730,18 @@ impl VpnBackend for CliBackend {
                     }, if stderr_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
-                                    return;
-                                }
+                                append_stderr_line(&mut stderr_buf, &mut stderr_truncated, &line);
                             }
                             Ok(None) => stderr_lines = None,
                             Err(err) => {
                                 let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                graceful_terminate_child(
+                                    &mut child,
+                                    stdout_lines,
+                                    stderr_lines,
+                                    graceful_stop_timeout,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -595,19 +749,52 @@ impl VpnBackend for CliBackend {
                 }
             }
 
-            let error = match child.wait().await {
+            if stop_requested {
+                graceful_terminate_child(
+                    &mut child,
+                    stdout_lines,
+                    stderr_lines,
+                    graceful_stop_timeout,
+                )
+                .await;
+                return;
+            }
+
+            let wait_result = tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
+                    graceful_terminate_child(&mut child, None, None, graceful_stop_timeout).await;
+                    return;
+                }
+                res = child.wait() => res,
+            };
+
+            let error = match wait_result {
                 Ok(status) if status.success() => return,
-                Ok(status) => ProcessError::CommandFailed {
-                    command: "openvpn3 log".to_string(),
-                    code: status.code(),
-                    message: "log process exited unsuccessfully".to_string(),
-                },
+                Ok(status) => {
+                    let message = if stderr_buf.trim().is_empty() {
+                        "log process exited unsuccessfully".to_string()
+                    } else {
+                        stderr_buf.trim().to_string()
+                    };
+                    ProcessError::CommandFailed {
+                        command: "openvpn3 log".to_string(),
+                        code: status.code(),
+                        message,
+                    }
+                }
                 Err(err) => ProcessError::Io(err),
             };
             let _ = tx.send(Err(error.into())).await;
         });
 
-        Ok(Box::pin(CliLogStream::new(rx, task)))
+        Ok(LogStream::with_shutdown(
+            CliLogStream::new(rx, stop_tx),
+            move || async move {
+                signal_stop(&stop_tx_shutdown);
+                let _ = task.await;
+            },
+        ))
     }
 
     async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {

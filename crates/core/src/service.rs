@@ -420,6 +420,7 @@ mod tests {
                     pid: None,
                     owner: None,
                     device: Some(format!("tun{idx}")),
+                    dco: None,
                     connected_to: None,
                     status: "Connected".to_string(),
                     status_kind: SessionStatusKind::Connected,
@@ -514,7 +515,7 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push("stream_logs".to_string());
-            Ok(Box::pin(futures::stream::empty()))
+            Ok(LogStream::new(futures::stream::empty()))
         }
 
         async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {

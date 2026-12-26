@@ -91,6 +91,7 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
                 pid: Some(241_999),
                 owner: Some("babananick".to_string()),
                 device: Some("tun0".to_string()),
+                dco: None,
                 connected_to: Some("udp:142.11.255.34:1194".to_string()),
                 status: "Connection, Client connected".to_string(),
                 status_kind: SessionStatusKind::Connected,

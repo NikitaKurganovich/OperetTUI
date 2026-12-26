@@ -823,6 +823,26 @@ impl App {
                 }
                 Vec::new()
             }
+            BackendEvent::CapabilitiesLoaded(capabilities) => {
+                self.capabilities = capabilities;
+                if !capabilities.live_logs && self.active_log_session.is_some() {
+                    self.active_log_session = None;
+                    self.logs.clear();
+                    self.log_scroll = 0;
+                    self.log_follow = true;
+                    vec![BackendCommand::AttachLogs { session_id: None }]
+                } else if capabilities.live_logs
+                    && self.active_log_session.is_none()
+                    && let Some(id) = self.selected_session_id.clone()
+                {
+                    self.active_log_session = Some(id.clone());
+                    vec![BackendCommand::AttachLogs {
+                        session_id: Some(id),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             BackendEvent::SnapshotLoaded {
                 configs,
                 sessions,
@@ -1601,6 +1621,7 @@ mod tests {
             pid: None,
             owner: None,
             device: Some("tun0".to_string()),
+            dco: None,
             connected_to: None,
             status: status.to_string(),
             status_kind: if status.contains("paused") {
@@ -2298,6 +2319,51 @@ mod tests {
             app.import_modal()
                 .and_then(|m| m.validation_error.as_deref())
                 .is_some_and(|e| e.contains("--tag"))
+        );
+    }
+
+    #[test]
+    fn capabilities_loaded_updates_app_and_detaches_logs_when_disabled() {
+        let now = Instant::now();
+        let mut app = App::new();
+        app.apply_backend_event(
+            BackendEvent::SnapshotLoaded {
+                configs: Ok(Vec::new()),
+                sessions: Ok(vec![sample_session("/ses/1", "Alpha", "connected")]),
+                stats: None,
+            },
+            now,
+        );
+        assert_eq!(
+            app.active_log_session().map(SessionId::as_str),
+            Some("/ses/1")
+        );
+
+        let cmds = app.apply_backend_event(
+            BackendEvent::CapabilitiesLoaded(BackendCapabilities {
+                live_logs: false,
+                import_tags: false,
+                ..BackendCapabilities::permissive()
+            }),
+            now,
+        );
+        assert_eq!(cmds, vec![BackendCommand::AttachLogs { session_id: None }]);
+        assert!(!app.capabilities().import_tags);
+        assert!(app.active_log_session().is_none());
+
+        let cmds = app.apply_backend_event(
+            BackendEvent::CapabilitiesLoaded(BackendCapabilities::permissive()),
+            now,
+        );
+        assert_eq!(
+            cmds,
+            vec![BackendCommand::AttachLogs {
+                session_id: Some(SessionId::new("/ses/1"))
+            }]
+        );
+        assert_eq!(
+            app.active_log_session().map(SessionId::as_str),
+            Some("/ses/1")
         );
     }
 }

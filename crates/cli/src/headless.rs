@@ -266,16 +266,246 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
     }
 }
 
+/// Output sink for streaming `logs --follow` records with cancellable writes
+/// and independent hangup detection.
+pub trait LogOutputSink {
+    /// Writes a single formatted line and returns `Ok(false)` on broken pipe.
+    fn write_line(&mut self, line: &str) -> impl Future<Output = Result<bool>>;
+
+    /// Resolves when the consumer end has closed, even if no records are emitted.
+    fn closed(&mut self) -> impl Future<Output = ()>;
+}
+
+/// Synchronous [`LogOutputSink`] adapter for buffers, files, and non-pipe streams.
+pub struct SyncLogSink<W>(pub W);
+
+impl<W: Write> LogOutputSink for SyncLogSink<W> {
+    async fn write_line(&mut self, line: &str) -> Result<bool> {
+        match writeln!(self.0, "{line}").and_then(|()| self.0.flush()) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+            Err(err) => Err(Error::Io(err)),
+        }
+    }
+
+    async fn closed(&mut self) {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+fn spawn_pipe_hangup_watcher(
+    pipe_fd: std::os::unix::io::OwnedFd,
+) -> std::io::Result<(
+    std::os::unix::io::OwnedFd,
+    tokio::sync::watch::Receiver<bool>,
+)> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::Errno;
+
+    let (wake_rx, wake_tx) = rustix::pipe::pipe()?;
+    let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut fds = [
+                PollFd::new(&pipe_fd, PollFlags::empty()),
+                PollFd::new(&wake_rx, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => {
+                    if !fds[1].revents().is_empty() {
+                        break;
+                    }
+                    let revents = fds[0].revents();
+                    if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+                        let _ = closed_tx.send(true);
+                        break;
+                    }
+                }
+                Err(Errno::INTR) => {}
+                Err(_) => {
+                    let _ = closed_tx.send(true);
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok((wake_tx, closed_rx))
+}
+
+/// Nonblocking Unix pipe sink supporting cancellable writes and quiet-pipe hangup detection.
+#[cfg(unix)]
+pub struct UnixPipeSink {
+    sender: Option<tokio::net::unix::pipe::Sender>,
+    originally_nonblocking: bool,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    wake_tx: Option<std::os::unix::io::OwnedFd>,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    closed_rx: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+#[cfg(unix)]
+impl UnixPipeSink {
+    /// Wraps an owned Unix pipe file descriptor in nonblocking async mode.
+    ///
+    /// Restores the original blocking flag on drop when this sink enabled `O_NONBLOCK`.
+    pub fn from_owned_fd(fd: std::os::unix::io::OwnedFd) -> std::io::Result<Self> {
+        let originally_nonblocking = rustix::fs::fcntl_getfl(&fd)
+            .is_ok_and(|flags| flags.contains(rustix::fs::OFlags::NONBLOCK));
+        let sender = tokio::net::unix::pipe::Sender::from_owned_fd(fd)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let (wake_tx, closed_rx) = {
+            use std::os::unix::io::AsFd as _;
+            let cloned = sender.as_fd().try_clone_to_owned()?;
+            let (wake_tx, closed_rx) = spawn_pipe_hangup_watcher(cloned)?;
+            (Some(wake_tx), Some(closed_rx))
+        };
+        Ok(Self {
+            sender: Some(sender),
+            originally_nonblocking,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            wake_tx,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            closed_rx,
+        })
+    }
+
+    /// Wraps an existing Tokio Unix pipe sender (primarily for testing).
+    #[must_use]
+    pub fn from_sender(sender: tokio::net::unix::pipe::Sender) -> Self {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let (wake_tx, closed_rx) = {
+            use std::os::unix::io::AsFd as _;
+            sender
+                .as_fd()
+                .try_clone_to_owned()
+                .and_then(spawn_pipe_hangup_watcher)
+                .map_or((None, None), |(wake, rx)| (Some(wake), Some(rx)))
+        };
+        Self {
+            sender: Some(sender),
+            originally_nonblocking: true,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            wake_tx,
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            closed_rx,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixPipeSink {
+    fn drop(&mut self) {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            self.wake_tx.take();
+        }
+        if let Some(sender) = self.sender.take()
+            && !self.originally_nonblocking
+        {
+            let _ = sender.into_blocking_fd();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl LogOutputSink for UnixPipeSink {
+    async fn write_line(&mut self, line: &str) -> Result<bool> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let Some(sender) = self.sender.as_mut() else {
+            return Ok(false);
+        };
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        match sender.write_all(buf.as_bytes()).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+            Err(err) => Err(Error::Io(err)),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn closed(&mut self) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        loop {
+            match sender.ready(tokio::io::Interest::ERROR).await {
+                Ok(ready) if ready.is_error() || ready.is_write_closed() => return,
+                Ok(_) => tokio::task::yield_now().await,
+                Err(_) => return,
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    async fn closed(&mut self) {
+        if let Some(closed_rx) = self.closed_rx.as_mut() {
+            let _ = closed_rx.wait_for(|&closed| closed).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Process stdout sink that uses nonblocking async pipe I/O when stdout is a Unix pipe.
+pub enum StdoutLogSink {
+    #[cfg(unix)]
+    Pipe(UnixPipeSink),
+    Sync(SyncLogSink<std::io::Stdout>),
+}
+
+impl StdoutLogSink {
+    /// Selects a nonblocking pipe sink when stdout is a Unix pipe, or synchronous stdout otherwise.
+    #[must_use]
+    pub fn from_stdout() -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsFd as _;
+            if let Ok(pipe) = std::io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .and_then(UnixPipeSink::from_owned_fd)
+            {
+                return Self::Pipe(pipe);
+            }
+        }
+        Self::Sync(SyncLogSink(std::io::stdout()))
+    }
+}
+
+impl LogOutputSink for StdoutLogSink {
+    async fn write_line(&mut self, line: &str) -> Result<bool> {
+        match self {
+            #[cfg(unix)]
+            Self::Pipe(pipe) => pipe.write_line(line).await,
+            Self::Sync(sync) => sync.write_line(line).await,
+        }
+    }
+
+    async fn closed(&mut self) {
+        match self {
+            #[cfg(unix)]
+            Self::Pipe(pipe) => pipe.closed().await,
+            Self::Sync(sync) => sync.closed().await,
+        }
+    }
+}
+
 /// Streams live logs (and optional history prefix) as NDJSON or raw lines until EOF,
 /// broken pipe, error, or cancellation.
-pub async fn execute_logs_follow<W, C>(
+pub async fn execute_logs_follow<S, C>(
     vpn: &VpnService,
     req: LogsFollowRequest,
-    writer: &mut W,
+    sink: &mut S,
     cancel: C,
 ) -> Result<FollowExit>
 where
-    W: Write,
+    S: LogOutputSink,
     C: Future<Output = CancelSignal>,
 {
     let resolved: ResolvedTarget<SessionId> = resolve_action_target(
@@ -300,76 +530,107 @@ where
     let backend = vpn.backend_name();
     let sel = vpn.selection_identity().as_str().to_string();
 
+    tokio::pin!(cancel);
+
     let (session_id, mut stream) = if let Some(lines) = req.lines {
-        let (resolved_id, entries) = vpn.log_history_for(resolved.as_target(), lines).await?;
+        let (resolved_id, entries) = tokio::select! {
+            biased;
+            sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
+            () = sink.closed() => return Ok(FollowExit::BrokenPipe),
+            res = vpn.log_history_for(resolved.as_target(), lines) => res?,
+        };
         for entry in &entries {
-            if !write_log_entry(writer, backend, &sel, resolved_id.as_str(), entry, req.json)? {
+            let line = format_log_entry(backend, &sel, resolved_id.as_str(), entry, req.json)?;
+            let keep_going = tokio::select! {
+                biased;
+                sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
+                res = sink.write_line(&line) => res?,
+            };
+            if !keep_going {
                 return Ok(FollowExit::BrokenPipe);
             }
         }
-        let live = vpn.stream_logs(&resolved_id, req.log_level).await?;
+        let live = tokio::select! {
+            biased;
+            sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
+            () = sink.closed() => return Ok(FollowExit::BrokenPipe),
+            res = vpn.stream_logs(&resolved_id, req.log_level) => res?,
+        };
         (resolved_id, live)
     } else {
-        vpn.stream_logs_for(resolved.as_target(), req.log_level)
-            .await?
-    };
-
-    tokio::pin!(cancel);
-    loop {
         tokio::select! {
             biased;
+            sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
+            () = sink.closed() => return Ok(FollowExit::BrokenPipe),
+            res = vpn.stream_logs_for(resolved.as_target(), req.log_level) => res?,
+        }
+    };
+
+    loop {
+        let maybe_item = tokio::select! {
+            biased;
             sig = &mut cancel => {
-                drop(stream);
-                let _ = writer.flush();
-                tokio::task::yield_now().await;
+                stream.shutdown().await;
                 return Ok(FollowExit::Cancelled(sig));
             }
-            maybe_item = stream.next() => {
-                match maybe_item {
-                    Some(Ok(entry)) => {
-                        if !write_log_entry(writer, backend, &sel, session_id.as_str(), &entry, req.json)? {
-                            drop(stream);
-                            tokio::task::yield_now().await;
-                            return Ok(FollowExit::BrokenPipe);
-                        }
+            () = sink.closed() => {
+                stream.shutdown().await;
+                return Ok(FollowExit::BrokenPipe);
+            }
+            item = stream.next() => item,
+        };
+
+        match maybe_item {
+            Some(Ok(entry)) => {
+                let line = format_log_entry(backend, &sel, session_id.as_str(), &entry, req.json)?;
+                let write_res = tokio::select! {
+                    biased;
+                    sig = &mut cancel => {
+                        stream.shutdown().await;
+                        return Ok(FollowExit::Cancelled(sig));
                     }
-                    Some(Err(err)) => {
-                        let _ = writer.flush();
-                        drop(stream);
-                        return Err(Error::Core(err));
+                    res = sink.write_line(&line) => res,
+                };
+                match write_res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        stream.shutdown().await;
+                        return Ok(FollowExit::BrokenPipe);
                     }
-                    None => {
-                        let _ = writer.flush();
-                        return Ok(FollowExit::CleanEof);
+                    Err(err) => {
+                        stream.shutdown().await;
+                        return Err(err);
                     }
                 }
+            }
+            Some(Err(err)) => {
+                stream.shutdown().await;
+                return Err(Error::Core(err));
+            }
+            None => {
+                stream.shutdown().await;
+                return Ok(FollowExit::CleanEof);
             }
         }
     }
 }
 
-fn write_log_entry<W: Write>(
-    writer: &mut W,
+fn format_log_entry(
     backend: &str,
     selection_identity: &str,
     session_id: &str,
     entry: &LogEntry,
     json: bool,
-) -> Result<bool> {
-    let line = if json {
+) -> Result<String> {
+    if json {
         serialize_json(&LogRecordDto::log(
             backend,
             selection_identity,
             session_id,
             entry,
-        ))?
+        ))
     } else {
-        entry.raw.clone()
-    };
-    match writeln!(writer, "{line}").and_then(|()| writer.flush()) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
-        Err(err) => Err(Error::Io(err)),
+        Ok(entry.raw.clone())
     }
 }
 
@@ -726,6 +987,7 @@ mod tests {
                     pid: Some(1234),
                     owner: Some("user".to_string()),
                     device: Some("tun0".to_string()),
+                    dco: None,
                     connected_to: Some("udp:1.2.3.4:1194".to_string()),
                     status: "Connection, Client connected".to_string(),
                     status_kind: SessionStatusKind::Connected,
@@ -1547,6 +1809,7 @@ mod tests {
         stream_error_on_start: Option<String>,
         pend_after_items: bool,
         dropped: Arc<std::sync::atomic::AtomicBool>,
+        started: Arc<tokio::sync::Notify>,
     }
 
     impl LogFakeBackend {
@@ -1563,6 +1826,7 @@ mod tests {
                 stream_error_on_start: None,
                 pend_after_items: false,
                 dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                started: Arc::new(tokio::sync::Notify::new()),
             }
         }
     }
@@ -1609,11 +1873,19 @@ mod tests {
                 });
             }
             let items = self.stream_items.lock().expect("lock").drain(..).collect();
-            Ok(Box::pin(DropTrackingStream {
-                items,
-                dropped: self.dropped.clone(),
-                pend_after_items: self.pend_after_items,
-            }))
+            let dropped = self.dropped.clone();
+            let dropped_for_shutdown = self.dropped.clone();
+            self.started.notify_one();
+            Ok(LogStream::with_shutdown(
+                DropTrackingStream {
+                    items,
+                    dropped,
+                    pend_after_items: self.pend_after_items,
+                },
+                move || async move {
+                    dropped_for_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            ))
         }
         async fn log_history(&self, id: &SessionId, lines: usize) -> CoreResult<Vec<LogEntry>> {
             self.base
@@ -1654,6 +1926,7 @@ mod tests {
             pid: None,
             owner: None,
             device: Some("tun1".to_string()),
+            dco: None,
             connected_to: None,
             status: "Paused".to_string(),
             status_kind: SessionStatusKind::Paused,
@@ -1765,7 +2038,7 @@ mod tests {
                 raw: "live line".to_string(),
                 level: operettui_core::domain::LogLevel::Status,
             }));
-        let mut buf = Vec::new();
+        let mut buf = SyncLogSink(Vec::new());
         let exit = execute_logs_follow(
             &VpnService::new(with_history.clone()),
             LogsFollowRequest {
@@ -1782,7 +2055,7 @@ mod tests {
         .await
         .expect("follow eof");
         assert_eq!(exit, FollowExit::CleanEof);
-        let text = String::from_utf8(buf).expect("utf8");
+        let text = String::from_utf8(buf.0).expect("utf8");
         let lines: Vec<serde_json::Value> = text
             .lines()
             .map(|l| serde_json::from_str(l).expect("ndjson"))
@@ -1795,7 +2068,7 @@ mod tests {
         // Startup failure produces empty stdout.
         let mut fail_start = LogFakeBackend::new(BackendCapabilities::permissive());
         fail_start.stream_error_on_start = Some("boom".to_string());
-        let mut buf = Vec::new();
+        let mut buf = SyncLogSink(Vec::new());
         let err = execute_logs_follow(
             &VpnService::new(Arc::new(fail_start)),
             LogsFollowRequest {
@@ -1812,7 +2085,7 @@ mod tests {
         .await
         .expect_err("startup fail");
         assert_eq!(err.code(), "backend_failure");
-        assert_eq!(buf, Vec::<u8>::new());
+        assert_eq!(buf.0, Vec::<u8>::new());
 
         // Mid-stream failure preserves emitted records and returns Err.
         let fail_mid = Arc::new(LogFakeBackend::new(BackendCapabilities::permissive()));
@@ -1826,7 +2099,7 @@ mod tests {
                 message: "mid boom".to_string(),
             }));
         }
-        let mut buf = Vec::new();
+        let mut buf = SyncLogSink(Vec::new());
         let err = execute_logs_follow(
             &VpnService::new(fail_mid),
             LogsFollowRequest {
@@ -1843,14 +2116,15 @@ mod tests {
         .await
         .expect_err("mid fail");
         assert!(err.to_string().contains("mid boom"));
-        assert_eq!(String::from_utf8(buf).expect("utf8").lines().count(), 1);
+        assert_eq!(String::from_utf8(buf.0).expect("utf8").lines().count(), 1);
 
         // Cancellation drops the underlying stream and returns the signal.
         for sig in [CancelSignal::SigInt, CancelSignal::SigTerm] {
             let mut pend = LogFakeBackend::new(BackendCapabilities::permissive());
             pend.pend_after_items = true;
             let dropped = pend.dropped.clone();
-            let mut buf = Vec::new();
+            let started = pend.started.clone();
+            let mut buf = SyncLogSink(Vec::new());
             let exit = execute_logs_follow(
                 &VpnService::new(Arc::new(pend)),
                 LogsFollowRequest {
@@ -1862,7 +2136,10 @@ mod tests {
                     json: false,
                 },
                 &mut buf,
-                async move { sig },
+                async move {
+                    started.notified().await;
+                    sig
+                },
             )
             .await
             .expect("cancel ok");
@@ -1887,12 +2164,211 @@ mod tests {
                 log_level: 4,
                 json: false,
             },
-            &mut BrokenPipeWriter,
+            &mut SyncLogSink(BrokenPipeWriter),
             std::future::pending(),
         )
         .await
         .expect("broken pipe ok");
         assert_eq!(exit, FollowExit::BrokenPipe);
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    struct SlowStartupBackend {
+        base: NonLinuxBackend,
+        pending_sessions: bool,
+        pending_history: bool,
+    }
+
+    #[async_trait]
+    impl VpnBackend for SlowStartupBackend {
+        fn backend_name(&self) -> &'static str {
+            self.base.backend_name()
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            self.base.capabilities
+        }
+        async fn version(&self) -> CoreResult<String> {
+            self.base.version().await
+        }
+        async fn list_configs(&self) -> CoreResult<Vec<ConfigProfile>> {
+            self.base.list_configs().await
+        }
+        async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
+            if self.pending_sessions {
+                std::future::pending().await
+            } else {
+                self.base.list_sessions().await
+            }
+        }
+        async fn session_stats(&self, id: &SessionId) -> CoreResult<SessionStats> {
+            self.base.session_stats(id).await
+        }
+        async fn start_session(&self, id: &ConfigId) -> CoreResult<ActionOutcome> {
+            self.base.start_session(id).await
+        }
+        async fn manage_session(
+            &self,
+            id: &SessionId,
+            action: SessionAction,
+        ) -> CoreResult<ActionOutcome> {
+            self.base.manage_session(id, action).await
+        }
+        async fn stream_logs(&self, _id: &SessionId, _level: u8) -> CoreResult<LogStream> {
+            std::future::pending().await
+        }
+        async fn log_history(&self, _id: &SessionId, _lines: usize) -> CoreResult<Vec<LogEntry>> {
+            if self.pending_history {
+                std::future::pending().await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        async fn import_config(&self, req: &ImportConfigRequest) -> CoreResult<ImportedConfig> {
+            self.base.import_config(req).await
+        }
+        async fn remove_config(&self, id: &ConfigId) -> CoreResult<ActionOutcome> {
+            self.base.remove_config(id).await
+        }
+        async fn rename_config(&self, id: &ConfigId, name: &str) -> CoreResult<ActionOutcome> {
+            self.base.rename_config(id, name).await
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_follow_cancels_during_startup_lookup_and_history() {
+        for (pending_sessions, pending_history, lines) in [
+            (true, false, None),
+            (false, true, Some(10)),
+            (false, false, None),
+        ] {
+            let backend = Arc::new(SlowStartupBackend {
+                base: NonLinuxBackend::sample(),
+                pending_sessions,
+                pending_history,
+            });
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let _ = cancel_tx.send(CancelSignal::SigTerm);
+            });
+            let mut sink = SyncLogSink(Vec::new());
+            let exit = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                execute_logs_follow(
+                    &VpnService::new(backend),
+                    LogsFollowRequest {
+                        target: Some("tun0".to_string()),
+                        id: None,
+                        selection: None,
+                        lines,
+                        log_level: 4,
+                        json: true,
+                    },
+                    &mut sink,
+                    async move { cancel_rx.await.unwrap_or(CancelSignal::SigTerm) },
+                ),
+            )
+            .await
+            .expect("startup cancellation must not hang")
+            .expect("cancel returns Ok");
+            assert_eq!(exit, FollowExit::Cancelled(CancelSignal::SigTerm));
+            assert!(sink.0.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pipe_sink_cancels_when_pipe_fills_and_exits_on_quiet_hangup() {
+        // 1. Slow consumer fills pipe buffer -> SIGTERM still cancels promptly.
+        let (tx, _rx_keep_open) = tokio::net::unix::pipe::pipe().expect("create pipe");
+        let mut sink = UnixPipeSink::from_sender(tx);
+        let mut flood_backend = LogFakeBackend::new(BackendCapabilities::permissive());
+        flood_backend.pend_after_items = true;
+        let dropped = flood_backend.dropped.clone();
+        {
+            let big = "x".repeat(16 * 1024);
+            let mut items = flood_backend.stream_items.lock().expect("lock");
+            for _ in 0..64 {
+                items.push(Ok(LogEntry {
+                    raw: big.clone(),
+                    level: operettui_core::domain::LogLevel::Info,
+                }));
+            }
+        }
+        let flood_backend = Arc::new(flood_backend);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = cancel_tx.send(CancelSignal::SigTerm);
+        });
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execute_logs_follow(
+                &VpnService::new(flood_backend),
+                LogsFollowRequest {
+                    target: Some("tun0".to_string()),
+                    id: None,
+                    selection: None,
+                    lines: None,
+                    log_level: 4,
+                    json: false,
+                },
+                &mut sink,
+                async move { cancel_rx.await.unwrap_or(CancelSignal::SigTerm) },
+            ),
+        )
+        .await
+        .expect("pipe fill cancellation must not block")
+        .expect("cancel returns Ok");
+        assert_eq!(exit, FollowExit::Cancelled(CancelSignal::SigTerm));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Quiet stream with consumer closing read end -> BrokenPipe promptly.
+        let (tx, rx) = tokio::net::unix::pipe::pipe().expect("create quiet pipe");
+        let mut sink = UnixPipeSink::from_sender(tx);
+        let mut quiet_backend = LogFakeBackend::new(BackendCapabilities::permissive());
+        quiet_backend.pend_after_items = true;
+        let dropped = quiet_backend.dropped.clone();
+        let quiet_backend = Arc::new(quiet_backend);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(rx);
+        });
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execute_logs_follow(
+                &VpnService::new(quiet_backend),
+                LogsFollowRequest {
+                    target: Some("tun0".to_string()),
+                    id: None,
+                    selection: None,
+                    lines: None,
+                    log_level: 4,
+                    json: false,
+                },
+                &mut sink,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("quiet pipe hangup must return promptly")
+        .expect("hangup returns Ok");
+        assert_eq!(exit, FollowExit::BrokenPipe);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipe_hangup_watcher_detects_closed_reader_and_wakes_on_drop() {
+        let (rx, tx) = rustix::pipe::pipe().expect("rustix pipe");
+        let (_wake_tx, mut closed_rx) = spawn_pipe_hangup_watcher(tx).expect("spawn watcher");
+        drop(rx);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            closed_rx.wait_for(|&closed| closed),
+        )
+        .await
+        .expect("watcher detects reader close")
+        .expect("watch channel open");
     }
 }

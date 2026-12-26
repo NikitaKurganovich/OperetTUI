@@ -87,6 +87,8 @@ pub struct SessionDto {
     pub pid: Option<u32>,
     pub owner: Option<String>,
     pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dco: Option<bool>,
     pub connected_to: Option<String>,
     pub status: String,
     pub status_kind: SessionStatusKindDto,
@@ -127,6 +129,7 @@ impl From<&Session> for SessionDto {
             pid: s.pid,
             owner: s.owner.clone(),
             device: s.device.clone(),
+            dco: s.dco,
             connected_to: s.connected_to.clone(),
             status: s.status.clone(),
             status_kind: s.status_kind.into(),

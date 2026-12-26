@@ -1,6 +1,6 @@
 use operettui_core::domain::{
-    ActionOutcome, ConfigId, ConfigProfile, ImportConfigRequest, ImportedConfig, LogEntry, Session,
-    SessionAction, SessionId, SessionStats,
+    ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
+    ImportedConfig, LogEntry, Session, SessionAction, SessionId, SessionStats,
 };
 use operettui_core::error::Result;
 
@@ -8,6 +8,7 @@ use operettui_core::error::Result;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendCommand {
     FetchVersion,
+    ProbeCapabilities,
     RefreshAll {
         selected_session_id: Option<SessionId>,
     },
@@ -36,6 +37,7 @@ pub enum BackendCommand {
 #[derive(Debug)]
 pub enum BackendEvent {
     VersionLoaded(Result<String>),
+    CapabilitiesLoaded(BackendCapabilities),
     SnapshotLoaded {
         configs: Result<Vec<ConfigProfile>>,
         sessions: Result<Vec<Session>>,

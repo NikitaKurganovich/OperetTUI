@@ -125,6 +125,7 @@ pub struct Session {
     pub pid: Option<u32>,
     pub owner: Option<String>,
     pub device: Option<String>,
+    pub dco: Option<bool>,
     pub connected_to: Option<String>,
     pub status: String,
     pub status_kind: SessionStatusKind,

@@ -7,7 +7,9 @@ use operettui::options::{RuntimeOptions, check_legacy_overrides};
 use operettui::registry::BackendRegistry;
 use operettui_cli::cli::{BackendCommands, Cli as SharedCli, Commands};
 use operettui_cli::error::{Error as CliError, Result as CliResult};
-use operettui_cli::headless::{CancelSignal, FollowExit, LogsFollowRequest, execute_logs_follow};
+use operettui_cli::headless::{
+    CancelSignal, FollowExit, LogsFollowRequest, StdoutLogSink, execute_logs_follow,
+};
 use operettui_cli::output::{BackendProbeDto, BackendShowDto, BackendUseOutcome, ErrorEnvelope};
 use operettui_cli::update::{UpdateOptions, execute_update};
 #[cfg(feature = "tui")]
@@ -111,7 +113,7 @@ async fn main() -> ExitCode {
                         Ok(fut) => fut,
                         Err(err) => return report_error(&err, logs_json),
                     };
-                    let mut stdout = std::io::stdout();
+                    let mut stdout = StdoutLogSink::from_stdout();
                     let req = LogsFollowRequest {
                         target,
                         id,
