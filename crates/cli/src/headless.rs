@@ -1504,7 +1504,10 @@ mod tests {
             assert!(matches!(err, Error::Core(CoreError::StaleSelection { .. })));
             assert_eq!(err.code(), "stale_selection");
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
     }
 
     struct DropTrackingStream {
@@ -1693,7 +1696,7 @@ mod tests {
         .await
         .expect("stats partial json");
         let stats_json: StatsReportDto = serde_json::from_str(&stats_out).expect("parse stats");
-        assert!(stats_json.stats.is_empty());
+        assert_eq!(stats_json.stats, BTreeMap::new());
         assert_eq!(stats_json.errors.len(), 2);
 
         let mut no_stats = NonLinuxBackend::sample();
@@ -1809,7 +1812,7 @@ mod tests {
         .await
         .expect_err("startup fail");
         assert_eq!(err.code(), "backend_failure");
-        assert!(buf.is_empty());
+        assert_eq!(buf, Vec::<u8>::new());
 
         // Mid-stream failure preserves emitted records and returns Err.
         let fail_mid = Arc::new(LogFakeBackend::new(BackendCapabilities::permissive()));

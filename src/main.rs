@@ -274,6 +274,7 @@ fn format_backend_show_text(dto: &BackendShowDto) -> String {
     lines.join("\n")
 }
 
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn register_cancel_signal() -> CliResult<impl std::future::Future<Output = CancelSignal>> {
     #[cfg(unix)]
     {

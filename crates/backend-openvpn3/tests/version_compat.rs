@@ -59,7 +59,7 @@ fn parses_v27_2_fixtures_accurately() {
     assert_eq!(verbose.len(), 2);
     assert_eq!(verbose[0].name, "ExampleVPN");
     assert!(verbose[0].valid);
-    assert!(verbose[0].tags.is_empty());
+    assert_eq!(verbose[0].tags, Vec::<String>::new());
     assert_eq!(verbose[0].last_used.as_deref(), Some("2026-12-18 22:19:15"));
     assert_eq!(
         verbose[0].acl.as_ref().map(|a| a.owner.as_str()),

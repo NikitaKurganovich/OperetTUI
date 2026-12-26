@@ -2281,7 +2281,7 @@ mod tests {
         modal.persistent = false;
         app.set_import_modal(Some(modal));
         let cmds = app.handle_key(press(KeyCode::Enter));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(
             app.import_modal()
                 .and_then(|m| m.validation_error.as_deref())
@@ -2293,7 +2293,7 @@ mod tests {
         modal2.tags = "corp".to_string();
         app.set_import_modal(Some(modal2));
         let cmds = app.handle_key(press(KeyCode::Enter));
-        assert!(cmds.is_empty());
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
         assert!(
             app.import_modal()
                 .and_then(|m| m.validation_error.as_deref())

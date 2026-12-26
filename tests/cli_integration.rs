@@ -2125,7 +2125,7 @@ esac
     assert!(!stats_stale.status.success());
     let env: ErrorEnvelope = serde_json::from_slice(&stats_stale.stderr).expect("stale envelope");
     assert_eq!(env.code, "stale_selection");
-    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+    assert_eq!(fs::read_to_string(&inv_log).expect("log"), "");
 
     // logs finite history and --follow --lines rejected without touching backend
     for args in [
@@ -2140,7 +2140,7 @@ esac
         let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("err envelope");
         assert_eq!(env.code, "unsupported_operation");
     }
-    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+    assert_eq!(fs::read_to_string(&inv_log).expect("log"), "");
 
     // logs --selection stale rejected without touching backend
     let logs_stale = operettui_cmd(&home_dir, &xdg_dir)
@@ -2158,7 +2158,7 @@ esac
     assert!(!logs_stale.status.success());
     let env: ErrorEnvelope = serde_json::from_slice(&logs_stale.stderr).expect("stale logs env");
     assert_eq!(env.code, "stale_selection");
-    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+    assert_eq!(fs::read_to_string(&inv_log).expect("log"), "");
 
     // logs --follow clean EOF
     let clean = operettui_cmd(&home_dir, &xdg_dir)
@@ -2174,7 +2174,7 @@ esac
         .output()
         .expect("logs clean");
     assert!(clean.status.success());
-    assert!(clean.stderr.is_empty());
+    assert_eq!(clean.stderr, Vec::<u8>::new());
     let clean_lines: Vec<serde_json::Value> = String::from_utf8(clean.stdout)
         .expect("utf8")
         .lines()
@@ -2250,7 +2250,7 @@ esac
     let mut stderr_buf = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut stderr_buf)
         .expect("read stderr");
-    assert!(stderr_buf.is_empty());
+    assert_eq!(stderr_buf, "");
 
     let child_pid_str = log_child_pid.to_string();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

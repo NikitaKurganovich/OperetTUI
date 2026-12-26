@@ -19,7 +19,7 @@ async fn real_openvpn3_read_only_smoke() {
 
     let version = backend.version().await.expect("version");
     println!("version: {version}");
-    assert!(!version.trim().is_empty());
+    assert_ne!(version.trim(), "");
 
     let configs = backend.list_configs().await.expect("list_configs");
     println!("configs count: {}", configs.len());

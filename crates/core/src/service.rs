@@ -610,8 +610,9 @@ mod tests {
             Err(Error::InvalidInput(_))
         ));
 
-        assert!(
-            fake.calls.lock().expect("lock").is_empty(),
+        assert_eq!(
+            *fake.calls.lock().expect("lock"),
+            Vec::<String>::new(),
             "backend must not be called when capability check fails"
         );
     }
