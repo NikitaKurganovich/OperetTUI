@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use futures::Stream;
 
 use crate::domain::{
-    ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
-    ImportedConfig, LogEntry, Session, SessionAction, SessionId, SessionStats,
+    ActionOutcome, BackendCapabilities, BackendProbe, ConfigId, ConfigProfile, ImportConfigRequest,
+    ImportedConfig, LogEntry, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
 };
 use crate::error::Result;
 
@@ -22,6 +22,50 @@ pub type LogStream = Pin<Box<dyn Stream<Item = Result<LogEntry>> + Send + 'stati
 pub trait VpnBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Opaque comparison identity for this backend adapter and its resource context.
+    fn selection_identity(&self) -> SelectionIdentity {
+        SelectionIdentity::new(format!("v1:{}", self.backend_name()))
+    }
+
+    /// Probes the backend's installation and runtime readiness.
+    async fn probe(&self) -> BackendProbe {
+        let backend = self.backend_name();
+        let selection_identity = self.selection_identity();
+        let capabilities = self.capabilities();
+        match self.version().await {
+            Ok(version) => BackendProbe {
+                backend,
+                selection_identity,
+                installed: true,
+                client_identity: Some(version),
+                service_context: None,
+                runtime_ready: true,
+                readiness_error: None,
+                capabilities,
+            },
+            Err(err @ crate::error::Error::BackendUnavailable { .. }) => BackendProbe {
+                backend,
+                selection_identity,
+                installed: false,
+                client_identity: None,
+                service_context: None,
+                runtime_ready: false,
+                readiness_error: Some(err.to_string()),
+                capabilities,
+            },
+            Err(err) => BackendProbe {
+                backend,
+                selection_identity,
+                installed: true,
+                client_identity: None,
+                service_context: None,
+                runtime_ready: false,
+                readiness_error: Some(err.to_string()),
+                capabilities,
+            },
+        }
+    }
 
     /// Parses and normalizes an explicit configuration ID that can be used without listing.
     fn parse_config_id(&self, _target: &str) -> Option<ConfigId> {

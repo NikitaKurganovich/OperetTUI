@@ -1,24 +1,35 @@
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use operettui::config::{BackendSelectionConfig, LoadedConfig, write_backend_selection};
+use operettui::registry::{BackendFactory, BackendRegistry, ResolvedBackendSpec};
 use operettui_backend_openvpn3::cli_backend::CliBackend;
 use operettui_cli::cli::{Commands, ConfigCommands};
 use operettui_cli::error::Error as CliError;
 use operettui_cli::headless::execute_subcommand;
-use operettui_cli::output::{CommandOutcome, StatusSnapshot};
-use operettui_cli::update::UpdateCheck;
-use operettui_core::backend::VpnBackend;
-use operettui_core::domain::{
-    ConfigId, ImportConfigRequest, LogLevel, SessionAction, SessionId, SessionStatusKind,
+use operettui_cli::output::{
+    BackendShowDto, BackendUseOutcome, CommandOutcome, ErrorEnvelope, StatusSnapshot,
 };
-use operettui_core::error::Error as CoreError;
+use operettui_cli::update::UpdateCheck;
+use operettui_core::backend::{LogStream, VpnBackend};
+use operettui_core::domain::{
+    ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
+    ImportedConfig, LogLevel, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
+    SessionStatusKind,
+};
+use operettui_core::error::{Error as CoreError, Result as CoreResult};
 use operettui_core::service::VpnService;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +76,94 @@ fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     assert!(status.success(), "install failed for test script");
     let _ = fs::remove_file(&src);
     final_path
+}
+
+fn operettui_cmd(home_dir: &Path, xdg_config_home: &Path) -> StdCommand {
+    let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_operettui"));
+    cmd.env("HOME", home_dir)
+        .env("XDG_CONFIG_HOME", xdg_config_home)
+        .env_remove("OPENVPN3_BIN");
+    cmd
+}
+
+fn configure_fake_openvpn3(
+    home_dir: &Path,
+    xdg_config_home: &Path,
+    script: &Path,
+) -> BackendUseOutcome {
+    let out = operettui_cmd(home_dir, xdg_config_home)
+        .args([
+            "backend",
+            "use",
+            "openvpn3-linux",
+            "--executable",
+            script.to_str().expect("utf8 path"),
+            "--json",
+        ])
+        .output()
+        .expect("run backend use");
+    assert!(
+        out.status.success(),
+        "backend use failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("parse BackendUseOutcome json")
+}
+
+fn config_path_from_show(home_dir: &Path, xdg_config_home: &Path) -> PathBuf {
+    let out = operettui_cmd(home_dir, xdg_config_home)
+        .args(["backend", "show", "--json"])
+        .output()
+        .expect("run backend show --json");
+    assert!(
+        out.status.success(),
+        "backend show failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dto: BackendShowDto = serde_json::from_slice(&out.stdout).expect("parse BackendShowDto");
+    PathBuf::from(dto.config_path)
+}
+
+fn init_local_bare_repo(dir: &Path) -> (String, String) {
+    let src = dir.join("src");
+    let bare = dir.join("bare.git");
+    fs::create_dir_all(&src).expect("create src");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&src, &["init", "-b", "main"]);
+    run_git(&src, &["config", "user.name", "Tester"]);
+    run_git(&src, &["config", "user.email", "tester@example.com"]);
+    fs::write(src.join("README.md"), "# test\n").expect("write readme");
+    run_git(&src, &["add", "README.md"]);
+    run_git(&src, &["commit", "-m", "initial"]);
+    let expected_sha = run_git(&src, &["rev-parse", "HEAD"]);
+
+    let clone_out = StdCommand::new("git")
+        .args([
+            "clone",
+            "--bare",
+            src.to_str().expect("utf8"),
+            bare.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("clone bare");
+    assert!(clone_out.status.success());
+
+    (format!("file://{}", bare.display()), expected_sha)
 }
 
 #[tokio::test]
@@ -453,7 +552,9 @@ esac
     let disconnected = execute_subcommand(
         &vpn,
         Commands::Disconnect {
-            target: "  /net/openvpn/v3/sessions/explicit \t".to_string(),
+            target: Some("  /net/openvpn/v3/sessions/explicit \t".to_string()),
+            id: None,
+            selection: None,
             json: true,
         },
     )
@@ -465,7 +566,9 @@ esac
     let connected = execute_subcommand(
         &vpn,
         Commands::Connect {
-            target: "\t/net/openvpn/v3/configuration/explicit  ".to_string(),
+            target: Some("\t/net/openvpn/v3/configuration/explicit  ".to_string()),
+            id: None,
+            selection: None,
             json: true,
         },
     )
@@ -577,6 +680,12 @@ esac
         ),
     );
 
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &script);
+
     let vpn = VpnService::new(Arc::new(CliBackend::new(&script)));
 
     let no_stats_out = execute_subcommand(
@@ -592,13 +701,8 @@ esac
     assert_eq!(no_stats_snap.stats, std::collections::BTreeMap::new());
     assert_eq!(no_stats_snap.connected_count, 1);
 
-    let full_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
-        .args([
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
-            "status",
-            "--json",
-        ])
+    let full_bin = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["status", "--json"])
         .output()
         .expect("run operettui status --json");
     assert!(full_bin.status.success());
@@ -631,14 +735,8 @@ esac
         Some("null")
     );
 
-    let connect_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
-        .args([
-            "connect",
-            "OfficeVPN",
-            "--json",
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
-        ])
+    let connect_bin = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["connect", "OfficeVPN", "--json"])
         .output()
         .expect("run operettui connect");
     assert!(connect_bin.status.success());
@@ -651,28 +749,36 @@ esac
     for (cmd, expected_flag) in [
         (
             Commands::Pause {
-                target: "tun0".to_string(),
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
             "--pause",
         ),
         (
             Commands::Resume {
-                target: "OfficeVPN".to_string(),
+                target: Some("OfficeVPN".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
             "--resume",
         ),
         (
             Commands::Restart {
-                target: "tun0".to_string(),
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
             "--restart",
         ),
         (
             Commands::Disconnect {
-                target: "OfficeVPN".to_string(),
+                target: Some("OfficeVPN".to_string()),
+                id: None,
+                selection: None,
                 json: true,
             },
             "--disconnect",
@@ -687,14 +793,8 @@ esac
         assert!(recorded.contains(expected_flag));
     }
 
-    let missing_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
-        .args([
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
-            "connect",
-            "DoesNotExist",
-            "--json",
-        ])
+    let missing_bin = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["connect", "DoesNotExist", "--json"])
         .output()
         .expect("run missing target");
     assert!(!missing_bin.status.success());
@@ -710,7 +810,9 @@ esac
     let ambig = execute_subcommand(
         &vpn,
         Commands::Connect {
-            target: "DupVPN".to_string(),
+            target: Some("DupVPN".to_string()),
+            id: None,
+            selection: None,
             json: true,
         },
     )
@@ -722,10 +824,8 @@ esac
     let ovpn_path = dir.path().join("branch.ovpn");
     fs::write(&ovpn_path, "client\n").expect("write branch.ovpn");
 
-    let import_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
+    let import_bin = operettui_cmd(&home_dir, &xdg_dir)
         .args([
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
             "config",
             "import",
             ovpn_path.to_str().expect("utf8 path"),
@@ -746,15 +846,8 @@ esac
         "/net/openvpn/v3/configuration/cfg_imported"
     );
 
-    let remove_bin = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
-        .args([
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
-            "config",
-            "remove",
-            "OfficeVPN",
-            "--json",
-        ])
+    let remove_bin = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["config", "remove", "OfficeVPN", "--json"])
         .output()
         .expect("run operettui config remove");
     assert!(remove_bin.status.success());
@@ -767,8 +860,11 @@ esac
         &vpn,
         Commands::Config {
             command: ConfigCommands::Rename {
-                target: "OfficeVPN".to_string(),
-                new_name: "HQ".to_string(),
+                target: Some("OfficeVPN".to_string()),
+                new_name: Some("HQ".to_string()),
+                id: None,
+                new_name_flag: None,
+                selection: None,
                 json: false,
             },
         },
@@ -777,15 +873,8 @@ esac
     .expect("config rename text");
     assert!(rename_out.contains("Configuration renamed"));
 
-    let missing_remove = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
-        .args([
-            "--openvpn3-bin",
-            script.to_str().expect("utf8 path"),
-            "config",
-            "remove",
-            "NoSuchProfile",
-            "--json",
-        ])
+    let missing_remove = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["config", "remove", "NoSuchProfile", "--json"])
         .output()
         .expect("run missing config remove");
     assert!(!missing_remove.status.success());
@@ -797,45 +886,7 @@ esac
 #[test]
 fn update_check_queries_local_bare_git_repo() {
     let dir = TempDir::new("update_check");
-    let src = dir.path().join("src");
-    let bare = dir.path().join("bare.git");
-    fs::create_dir_all(&src).expect("create src");
-
-    let run_git = |cwd: &Path, args: &[&str]| {
-        let out = StdCommand::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .expect("run git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-
-    run_git(&src, &["init", "-b", "main"]);
-    run_git(&src, &["config", "user.name", "Tester"]);
-    run_git(&src, &["config", "user.email", "tester@example.com"]);
-    fs::write(src.join("README.md"), "# test\n").expect("write readme");
-    run_git(&src, &["add", "README.md"]);
-    run_git(&src, &["commit", "-m", "initial"]);
-    let expected_sha = run_git(&src, &["rev-parse", "HEAD"]);
-
-    let clone_out = StdCommand::new("git")
-        .args([
-            "clone",
-            "--bare",
-            src.to_str().expect("utf8"),
-            bare.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("clone bare");
-    assert!(clone_out.status.success());
-
-    let repo_url = format!("file://{}", bare.display());
+    let (repo_url, expected_sha) = init_local_bare_repo(dir.path());
     let check_out = StdCommand::new(env!("CARGO_BIN_EXE_operettui"))
         .args([
             "update", "--check", "--json", "--repo", &repo_url, "--ref", "main",
@@ -855,6 +906,1057 @@ fn update_check_queries_local_bare_git_repo() {
     assert_eq!(
         parsed.update_available,
         parsed.dirty || parsed.current_commit.as_deref() != Some(expected_sha.as_str())
+    );
+}
+
+#[test]
+fn missing_config_uses_fixed_default_backend() {
+    let dir = TempDir::new("missing_cfg");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--json"])
+        .output()
+        .expect("run backend show --json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let show: BackendShowDto = serde_json::from_slice(&out.stdout).expect("parse BackendShowDto");
+    assert!(!show.config_exists);
+    assert_eq!(show.schema_version, 1);
+    assert_eq!(show.kind, "openvpn3-linux");
+    assert_eq!(show.executable, "openvpn3");
+}
+
+#[test]
+fn backend_use_and_manual_config_edit_share_active_selection_and_relative_paths() {
+    let dir = TempDir::new("shared_cfg");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    let other_cwd = dir.path().join("other_cwd");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+    fs::create_dir_all(&other_cwd).expect("create other_cwd");
+
+    let make_script = |dir: &Path, name: &str, version: &str, log_path: &Path| {
+        write_executable_script(
+            dir,
+            name,
+            &format!(
+                r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{log}"
+case "${{1:-}}" in
+  version) printf '{version}\n' ;;
+  configs-list) printf '{{}}\n' ;;
+  sessions-list) printf '' ;;
+  *) exit 0 ;;
+esac
+"#,
+                log = log_path.display()
+            ),
+        )
+    };
+
+    let log_a = dir.path().join("a.log");
+    let log_b = dir.path().join("b.log");
+    let script_a = make_script(dir.path(), "vpn_a", "FakeA 1.0", &log_a);
+    let script_b = make_script(dir.path(), "vpn_b", "FakeB 2.0", &log_b);
+
+    let outcome_a = configure_fake_openvpn3(&home_dir, &xdg_dir, &script_a);
+    let config_path = config_path_from_show(&home_dir, &xdg_dir);
+    assert!(config_path.exists());
+    let mode = fs::metadata(&config_path)
+        .expect("config metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let raw = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(raw.contains("schema_version = 1"));
+    assert!(raw.contains("[backend]"));
+
+    // Manual edit switches executable to script_b
+    fs::write(
+        &config_path,
+        format!(
+            "schema_version = 1\n\n[backend]\nkind = \"openvpn3-linux\"\nexecutable = {:?}\n",
+            script_b.display().to_string()
+        ),
+    )
+    .expect("write manual config");
+
+    let show_b_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--json"])
+        .output()
+        .expect("run backend show");
+    assert!(show_b_out.status.success());
+    let show_b: BackendShowDto = serde_json::from_slice(&show_b_out.stdout).expect("parse show_b");
+    assert_ne!(show_b.selection_identity, outcome_a.selection_identity);
+
+    let status_b_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status");
+    assert!(status_b_out.status.success());
+    let status_b: StatusSnapshot =
+        serde_json::from_slice(&status_b_out.stdout).expect("parse status_b");
+    assert_eq!(status_b.version.as_deref(), Some("FakeB 2.0"));
+    assert!(log_b.exists());
+
+    // Relative path resolves relative to config dir regardless of caller CWD
+    let cfg_dir = config_path.parent().expect("config parent");
+    let rel_bin_dir = cfg_dir.join("bin");
+    fs::create_dir_all(&rel_bin_dir).expect("create rel bin dir");
+    let log_rel = dir.path().join("rel.log");
+    let _script_rel = make_script(&rel_bin_dir, "fake_vpn", "FakeRel 3.0", &log_rel);
+    fs::write(
+        &config_path,
+        "schema_version = 1\n\n[backend]\nkind = \"openvpn3-linux\"\nexecutable = \"./bin/fake_vpn\"\n",
+    )
+    .expect("write relative config");
+
+    let status_rel_out = operettui_cmd(&home_dir, &xdg_dir)
+        .current_dir(&other_cwd)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status from other cwd");
+    assert!(
+        status_rel_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_rel_out.stderr)
+    );
+    let status_rel: StatusSnapshot =
+        serde_json::from_slice(&status_rel_out.stdout).expect("parse status_rel");
+    assert_eq!(status_rel.version.as_deref(), Some("FakeRel 3.0"));
+    assert!(log_rel.exists());
+}
+
+#[test]
+fn malformed_or_unsupported_config_fails_vpn_but_keeps_help_version_update_working() {
+    let dir = TempDir::new("bad_cfg");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let config_path = config_path_from_show(&home_dir, &xdg_dir);
+    fs::create_dir_all(config_path.parent().expect("parent")).expect("create config dir");
+    let (repo_url, _) = init_local_bare_repo(dir.path());
+
+    for bad_content in [
+        "this is not valid toml = [",
+        "schema_version = 99\n\n[backend]\nkind = \"openvpn3-linux\"\n",
+    ] {
+        fs::write(&config_path, bad_content).expect("write bad config");
+
+        let status = operettui_cmd(&home_dir, &xdg_dir)
+            .args(["status", "--json"])
+            .output()
+            .expect("run status with bad config");
+        assert!(!status.status.success());
+        let env: ErrorEnvelope =
+            serde_json::from_slice(&status.stderr).expect("parse ErrorEnvelope");
+        assert!(!env.ok);
+        assert_eq!(env.code, "invalid_config");
+
+        let help = operettui_cmd(&home_dir, &xdg_dir)
+            .arg("--help")
+            .output()
+            .expect("run --help");
+        assert!(help.status.success());
+
+        let version = operettui_cmd(&home_dir, &xdg_dir)
+            .arg("--version")
+            .output()
+            .expect("run --version");
+        assert!(version.status.success());
+
+        let update = operettui_cmd(&home_dir, &xdg_dir)
+            .args([
+                "update",
+                "--check",
+                "--repo",
+                &repo_url,
+                "--ref",
+                "main",
+                "--git-bin",
+                "git",
+                "--json",
+            ])
+            .output()
+            .expect("run update --check");
+        assert!(
+            update.status.success(),
+            "update --check failed: {}",
+            String::from_utf8_lossy(&update.stderr)
+        );
+    }
+}
+
+#[test]
+fn legacy_overrides_rejected_with_migration_guidance_without_side_effects() {
+    let dir = TempDir::new("legacy_override");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let target_a = write_executable_script(
+        dir.path(),
+        "target_a",
+        r#"#!/usr/bin/env sh
+case "${1:-}" in
+  version) printf 'A\n' ;;
+  configs-list) printf '{}\n' ;;
+  sessions-list) printf '' ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    let evil_log = dir.path().join("evil.log");
+    let evil_script = write_executable_script(
+        dir.path(),
+        "evil_vpn",
+        &format!(
+            "#!/usr/bin/env sh\necho invoked >> \"{}\"\nexit 9\n",
+            evil_log.display()
+        ),
+    );
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &target_a);
+    let config_path = config_path_from_show(&home_dir, &xdg_dir);
+    let before = fs::read_to_string(&config_path).expect("read config before");
+
+    let cli_flag = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "--openvpn3-bin",
+            evil_script.to_str().expect("utf8"),
+            "status",
+            "--json",
+        ])
+        .output()
+        .expect("run with --openvpn3-bin");
+    assert!(!cli_flag.status.success());
+    let env: ErrorEnvelope = serde_json::from_slice(&cli_flag.stderr).expect("parse err");
+    assert_eq!(env.code, "legacy_override");
+    assert!(env.error.contains("backend use openvpn3-linux"));
+
+    for args in [
+        vec!["status", "--json"],
+        vec!["connect", "OfficeVPN", "--json"],
+    ] {
+        let out = operettui_cmd(&home_dir, &xdg_dir)
+            .env("OPENVPN3_BIN", &evil_script)
+            .args(args)
+            .output()
+            .expect("run with OPENVPN3_BIN");
+        assert!(!out.status.success());
+        let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("parse err");
+        assert_eq!(env.code, "legacy_override");
+        assert!(env.error.contains("backend use openvpn3-linux"));
+    }
+
+    assert!(!evil_log.exists(), "evil script must never be invoked");
+    let after = fs::read_to_string(&config_path).expect("read config after");
+    assert_eq!(before, after);
+
+    let empty_env_out = operettui_cmd(&home_dir, &xdg_dir)
+        .env("OPENVPN3_BIN", "")
+        .args(["status", "--json"])
+        .output()
+        .expect("run with empty OPENVPN3_BIN");
+    assert!(
+        empty_env_out.status.success(),
+        "empty OPENVPN3_BIN must be ignored, stderr: {}",
+        String::from_utf8_lossy(&empty_env_out.stderr)
+    );
+
+    let (repo_url, _) = init_local_bare_repo(dir.path());
+    for args in [
+        vec!["--help"],
+        vec!["--version"],
+        vec![
+            "update",
+            "--check",
+            "--repo",
+            &repo_url,
+            "--ref",
+            "main",
+            "--git-bin",
+            "git",
+            "--json",
+        ],
+        vec![
+            "backend",
+            "use",
+            "openvpn3-linux",
+            "--executable",
+            target_a.to_str().expect("utf8"),
+            "--json",
+        ],
+    ] {
+        let out = operettui_cmd(&home_dir, &xdg_dir)
+            .env("OPENVPN3_BIN", &evil_script)
+            .args(args)
+            .output()
+            .expect("run allowed command with OPENVPN3_BIN");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!evil_log.exists());
+}
+
+#[test]
+fn concurrent_backend_use_writes_are_atomic_and_preserve_unrelated_settings() {
+    let dir = TempDir::new("concurrent_use");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let script_a = write_executable_script(dir.path(), "vpn_a", "#!/usr/bin/env sh\nexit 0\n");
+    let script_b = write_executable_script(dir.path(), "vpn_b", "#!/usr/bin/env sh\nexit 0\n");
+
+    let config_path = config_path_from_show(&home_dir, &xdg_dir);
+    let config_dir = config_path.parent().expect("config parent").to_path_buf();
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::write(
+        &config_path,
+        "schema_version = 1\n\n[navigation]\nquit = [\"q\"]\n\n[custom]\nflag = true\n",
+    )
+    .expect("seed config.toml");
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let home = home_dir.clone();
+        let xdg = xdg_dir.clone();
+        let exe = if i % 2 == 0 {
+            script_a.clone()
+        } else {
+            script_b.clone()
+        };
+        handles.push(thread::spawn(move || {
+            let out = operettui_cmd(&home, &xdg)
+                .args([
+                    "backend",
+                    "use",
+                    "openvpn3-linux",
+                    "--executable",
+                    exe.to_str().expect("utf8"),
+                    "--json",
+                ])
+                .output()
+                .expect("run concurrent backend use");
+            assert!(
+                out.status.success(),
+                "worker {i} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread join");
+    }
+
+    let final_raw = fs::read_to_string(&config_path).expect("read final config.toml");
+    let parsed: toml::Value = toml::from_str(&final_raw).expect("valid TOML");
+    assert_eq!(
+        parsed["navigation"]["quit"][0].as_str(),
+        Some("q"),
+        "navigation.quit preserved"
+    );
+    assert_eq!(parsed["custom"]["flag"].as_bool(), Some(true));
+
+    for entry in fs::read_dir(&config_dir).expect("read config dir") {
+        let name = entry.expect("dir entry").file_name();
+        let name_str = name.to_string_lossy();
+        assert!(
+            !name_str.contains(".tmp."),
+            "leftover temp file found: {name_str}"
+        );
+    }
+}
+
+#[test]
+fn backend_show_probe_separates_installation_and_readiness() {
+    let dir = TempDir::new("probe");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let healthy = write_executable_script(
+        dir.path(),
+        "healthy_vpn",
+        r#"#!/usr/bin/env sh
+case "${1:-}" in
+  version) printf 'OpenVPN3/Linux v27.1 (openvpn3)\nOpenVPN core 3.11.7 linux x86_64 64-bit\n' ;;
+  sessions-list) exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &healthy);
+    let out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--probe", "--json"])
+        .output()
+        .expect("probe healthy");
+    assert!(out.status.success());
+    let dto: BackendShowDto = serde_json::from_slice(&out.stdout).expect("parse healthy probe");
+    let probe = dto.probe.expect("probe present");
+    assert!(probe.installed);
+    assert!(probe.runtime_ready);
+    assert!(
+        probe
+            .client_identity
+            .as_deref()
+            .is_some_and(|s| s.contains("v27.1"))
+    );
+    assert!(
+        probe
+            .service_context
+            .as_deref()
+            .is_some_and(|s| s.contains("net.openvpn.v3.*") && s.contains("3.11.7"))
+    );
+    assert!(probe.readiness_error.is_none());
+
+    let no_daemon = write_executable_script(
+        dir.path(),
+        "nodaemon_vpn",
+        r#"#!/usr/bin/env sh
+case "${1:-}" in
+  version) printf 'OpenVPN3/Linux v27.1 (openvpn3)\n' ;;
+  sessions-list) echo "D-Bus service unavailable" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+"#,
+    );
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &no_daemon);
+    let out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--probe", "--json"])
+        .output()
+        .expect("probe no daemon");
+    assert!(out.status.success());
+    let dto: BackendShowDto = serde_json::from_slice(&out.stdout).expect("parse nodaemon probe");
+    let probe = dto.probe.expect("probe present");
+    assert!(probe.installed);
+    assert!(!probe.runtime_ready);
+    assert!(
+        probe
+            .readiness_error
+            .as_deref()
+            .is_some_and(|s| s.contains("D-Bus service unavailable"))
+    );
+
+    configure_fake_openvpn3(&home_dir, &xdg_dir, Path::new("/nonexistent/path/openvpn3"));
+    let out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--probe", "--json"])
+        .output()
+        .expect("probe missing");
+    assert!(out.status.success());
+    let dto: BackendShowDto = serde_json::from_slice(&out.stdout).expect("parse missing probe");
+    let probe = dto.probe.expect("probe present");
+    assert!(!probe.installed);
+    assert!(!probe.runtime_ready);
+    assert!(probe.readiness_error.is_some());
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+struct FakeBackend {
+    name: &'static str,
+    selection: SelectionIdentity,
+    unavailable: bool,
+    calls: Arc<AtomicUsize>,
+    caps: BackendCapabilities,
+}
+
+impl VpnBackend for FakeBackend {
+    fn backend_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.caps
+    }
+
+    fn selection_identity(&self) -> SelectionIdentity {
+        self.selection.clone()
+    }
+
+    fn version<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, CoreResult<String>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let unavailable = self.unavailable;
+        Box::pin(async move {
+            if unavailable {
+                return Err(CoreError::BackendUnavailable {
+                    message: "alpha unavailable".to_string(),
+                });
+            }
+            Ok("fake 1.0".to_string())
+        })
+    }
+
+    fn list_configs<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFuture<'async_trait, CoreResult<Vec<ConfigProfile>>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let unavailable = self.unavailable;
+        Box::pin(async move {
+            if unavailable {
+                return Err(CoreError::BackendUnavailable {
+                    message: "alpha unavailable".to_string(),
+                });
+            }
+            Ok(vec![ConfigProfile {
+                id: ConfigId::new("cfg:shared"),
+                name: "Shared".to_string(),
+                imported: None,
+                imported_tstamp: None,
+                last_used: None,
+                last_used_tstamp: None,
+                use_count: 0,
+                dco: false,
+                valid: true,
+                transfer_owner_session: false,
+                tags: Vec::new(),
+                acl: None,
+            }])
+        })
+    }
+
+    fn list_sessions<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFuture<'async_trait, CoreResult<Vec<Session>>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let unavailable = self.unavailable;
+        Box::pin(async move {
+            if unavailable {
+                return Err(CoreError::BackendUnavailable {
+                    message: "alpha unavailable".to_string(),
+                });
+            }
+            Ok(vec![Session {
+                id: SessionId::new("ses:shared"),
+                config_name: "Shared".to_string(),
+                created: None,
+                pid: None,
+                owner: None,
+                device: None,
+                connected_to: None,
+                status: "Connected".to_string(),
+                status_kind: SessionStatusKind::Connected,
+            }])
+        })
+    }
+
+    fn session_stats<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 SessionId,
+    ) -> BoxFuture<'async_trait, CoreResult<SessionStats>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move { Ok(SessionStats::default()) })
+    }
+
+    fn start_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 ConfigId,
+    ) -> BoxFuture<'async_trait, CoreResult<ActionOutcome>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Ok(ActionOutcome {
+                message: "started".to_string(),
+            })
+        })
+    }
+
+    fn manage_session<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 SessionId,
+        _action: SessionAction,
+    ) -> BoxFuture<'async_trait, CoreResult<ActionOutcome>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Ok(ActionOutcome {
+                message: "managed".to_string(),
+            })
+        })
+    }
+
+    fn stream_logs<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 SessionId,
+        _log_level: u8,
+    ) -> BoxFuture<'async_trait, CoreResult<LogStream>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Err(CoreError::UnsupportedOperation {
+                operation: "stream_logs".to_string(),
+            })
+        })
+    }
+
+    fn import_config<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _req: &'life1 ImportConfigRequest,
+    ) -> BoxFuture<'async_trait, CoreResult<ImportedConfig>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Err(CoreError::UnsupportedOperation {
+                operation: "import_config".to_string(),
+            })
+        })
+    }
+
+    fn remove_config<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 ConfigId,
+    ) -> BoxFuture<'async_trait, CoreResult<ActionOutcome>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Err(CoreError::UnsupportedOperation {
+                operation: "remove_config".to_string(),
+            })
+        })
+    }
+
+    fn rename_config<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 ConfigId,
+        _new_name: &'life2 str,
+    ) -> BoxFuture<'async_trait, CoreResult<ActionOutcome>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Err(CoreError::UnsupportedOperation {
+                operation: "rename_config".to_string(),
+            })
+        })
+    }
+}
+
+struct FakeAlphaFactory {
+    unavailable: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl BackendFactory for FakeAlphaFactory {
+    fn kind(&self) -> &'static str {
+        "fake-alpha"
+    }
+
+    fn default_executable(&self) -> PathBuf {
+        PathBuf::from("alpha")
+    }
+
+    fn validate_config(
+        &self,
+        config: &BackendSelectionConfig,
+        _config_dir: &Path,
+    ) -> Result<ResolvedBackendSpec, CliError> {
+        for key in config.extra.keys() {
+            if key != "alpha_only" {
+                return Err(CliError::InvalidConfig(format!("unexpected key: {key}")));
+            }
+        }
+        let exe = config
+            .executable
+            .clone()
+            .unwrap_or_else(|| self.default_executable());
+        Ok(ResolvedBackendSpec {
+            kind: "fake-alpha".to_string(),
+            configured_executable: exe.clone(),
+            resolved_executable: exe,
+            extra: config.extra.clone(),
+        })
+    }
+
+    fn build(&self, spec: &ResolvedBackendSpec) -> Result<Arc<dyn VpnBackend>, CliError> {
+        Ok(Arc::new(FakeBackend {
+            name: "fake-alpha",
+            selection: SelectionIdentity::new(format!(
+                "v1:fake-alpha:{}",
+                spec.resolved_executable.display()
+            )),
+            unavailable: self.unavailable,
+            calls: Arc::clone(&self.calls),
+            caps: BackendCapabilities {
+                pause_resume: true,
+                restart: true,
+                session_stats: true,
+                multi_session: true,
+                live_logs: false,
+                import_config: true,
+                remove_config: true,
+                manage_config: true,
+            },
+        }))
+    }
+}
+
+struct FakeBetaFactory {
+    builds: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl BackendFactory for FakeBetaFactory {
+    fn kind(&self) -> &'static str {
+        "fake-beta"
+    }
+
+    fn default_executable(&self) -> PathBuf {
+        PathBuf::from("beta")
+    }
+
+    fn validate_config(
+        &self,
+        config: &BackendSelectionConfig,
+        _config_dir: &Path,
+    ) -> Result<ResolvedBackendSpec, CliError> {
+        if let Some(key) = config.extra.keys().next() {
+            return Err(CliError::InvalidConfig(format!(
+                "unknown key `{key}` for fake-beta"
+            )));
+        }
+        let exe = config
+            .executable
+            .clone()
+            .unwrap_or_else(|| self.default_executable());
+        Ok(ResolvedBackendSpec {
+            kind: "fake-beta".to_string(),
+            configured_executable: exe.clone(),
+            resolved_executable: exe,
+            extra: BTreeMap::new(),
+        })
+    }
+
+    fn build(&self, spec: &ResolvedBackendSpec) -> Result<Arc<dyn VpnBackend>, CliError> {
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(FakeBackend {
+            name: "fake-beta",
+            selection: SelectionIdentity::new(format!(
+                "v1:fake-beta:{}",
+                spec.resolved_executable.display()
+            )),
+            unavailable: false,
+            calls: Arc::clone(&self.calls),
+            caps: BackendCapabilities {
+                pause_resume: false,
+                restart: false,
+                session_stats: false,
+                multi_session: false,
+                live_logs: false,
+                import_config: false,
+                remove_config: false,
+                manage_config: false,
+            },
+        }))
+    }
+}
+
+#[tokio::test]
+async fn registry_isolation_and_colliding_id_stale_selection_across_two_fake_kinds() {
+    let dir = TempDir::new("registry_iso");
+    let config_path = dir.path().join("config.toml");
+
+    let alpha_calls = Arc::new(AtomicUsize::new(0));
+    let beta_builds = Arc::new(AtomicUsize::new(0));
+    let beta_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut registry = BackendRegistry::new();
+    registry.register(Arc::new(FakeAlphaFactory {
+        unavailable: true,
+        calls: Arc::clone(&alpha_calls),
+    }));
+    registry.register(Arc::new(FakeBetaFactory {
+        builds: Arc::clone(&beta_builds),
+        calls: Arc::clone(&beta_calls),
+    }));
+
+    let mut alpha_extra = BTreeMap::new();
+    alpha_extra.insert("alpha_only".to_string(), toml::Value::Boolean(true));
+    let alpha_loaded = LoadedConfig {
+        path: config_path.clone(),
+        exists: true,
+        schema_version: 1,
+        backend: BackendSelectionConfig {
+            kind: "fake-alpha".to_string(),
+            executable: Some(PathBuf::from("alpha")),
+            extra: alpha_extra.clone(),
+        },
+    };
+    let alpha_spec = registry.resolve(&alpha_loaded).expect("alpha resolves");
+    let (_, alpha_vpn) = registry.build_active(&alpha_loaded).expect("alpha builds");
+    let alpha_sel = alpha_vpn.selection_identity().as_str().to_string();
+    let status = alpha_vpn
+        .status(true)
+        .await
+        .expect_err("unavailable alpha backend fails status");
+    assert!(matches!(status, CoreError::BackendUnavailable { .. }));
+    assert_eq!(beta_builds.load(Ordering::Relaxed), 0);
+    assert_eq!(alpha_spec.kind, "fake-alpha");
+
+    // Persist alpha with alpha_only, then switch to beta via validate_and_save_selection
+    write_backend_selection(&config_path, &alpha_loaded.backend).expect("write alpha");
+    let (beta_loaded, _beta_spec, beta_vpn) = registry
+        .validate_and_save_selection(&config_path, "fake-beta", None, dir.path())
+        .expect("switch to beta");
+    assert!(beta_loaded.backend.extra.is_empty());
+
+    // Leaving alpha_only on a manual beta config fails resolve with InvalidConfig
+    let bad_beta = LoadedConfig {
+        path: config_path,
+        exists: true,
+        schema_version: 1,
+        backend: BackendSelectionConfig {
+            kind: "fake-beta".to_string(),
+            executable: Some(PathBuf::from("beta")),
+            extra: alpha_extra,
+        },
+    };
+    assert!(matches!(
+        registry.resolve(&bad_beta),
+        Err(CliError::InvalidConfig(_))
+    ));
+
+    // Machine action scoped to alpha's selection fails with StaleSelection and makes 0 calls to beta
+    beta_calls.store(0, Ordering::Relaxed);
+    let err = execute_subcommand(
+        &beta_vpn,
+        Commands::Connect {
+            target: None,
+            id: Some("cfg:shared".to_string()),
+            selection: Some(alpha_sel.clone()),
+            json: true,
+        },
+    )
+    .await
+    .expect_err("stale selection must fail");
+    assert_eq!(err.code(), "stale_selection");
+    assert_eq!(beta_calls.load(Ordering::Relaxed), 0);
+
+    let pause_err = execute_subcommand(
+        &beta_vpn,
+        Commands::Pause {
+            target: None,
+            id: Some("ses:shared".to_string()),
+            selection: Some(alpha_sel),
+            json: true,
+        },
+    )
+    .await
+    .expect_err("stale selection must fail before capability check");
+    assert_eq!(pause_err.code(), "stale_selection");
+    assert_eq!(beta_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn compiled_binary_machine_actions_and_stale_selection() {
+    let dir = TempDir::new("machine_actions");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("create home");
+    fs::create_dir_all(&xdg_dir).expect("create xdg");
+
+    let make_script = |name: &str, log: &Path| {
+        write_executable_script(
+            dir.path(),
+            name,
+            &format!(
+                r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{log}"
+case "${{1:-}}" in
+  version) printf 'OpenVPN3/Linux v27.1 (openvpn3)\n' ;;
+  configs-list) printf '{{}}\n' ;;
+  sessions-list) printf '' ;;
+  session-start) printf 'Session started\n' ;;
+  session-manage) printf 'Session managed\n' ;;
+  config-import) printf 'Configuration imported.  Configuration path: /net/openvpn/v3/configuration/cfg_new\n' ;;
+  config-remove) printf 'Configuration removed\n' ;;
+  config-manage) printf 'Configuration updated\n' ;;
+  *) exit 0 ;;
+esac
+"#,
+                log = log.display()
+            ),
+        )
+    };
+
+    let log_a = dir.path().join("a.log");
+    let log_b = dir.path().join("b.log");
+    let target_a = make_script("target_a", &log_a);
+    let target_b = make_script("target_b", &log_b);
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &target_a);
+
+    let status_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status");
+    assert!(status_out.status.success());
+    let snap: StatusSnapshot = serde_json::from_slice(&status_out.stdout).expect("parse status");
+    let sel_a = snap.selection_identity;
+
+    let ovpn = dir.path().join("test.ovpn");
+    fs::write(&ovpn, "client\n").expect("write ovpn");
+    let _ = fs::remove_file(&log_a);
+
+    let machine_cmds: Vec<Vec<&str>> = vec![
+        vec![
+            "connect",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/configuration/cfg1",
+            "--json",
+        ],
+        vec![
+            "pause",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ],
+        vec![
+            "resume",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ],
+        vec![
+            "restart",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ],
+        vec![
+            "disconnect",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ],
+        vec![
+            "config",
+            "import",
+            ovpn.to_str().expect("utf8"),
+            "--selection",
+            &sel_a,
+            "--json",
+        ],
+        vec![
+            "config",
+            "remove",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/configuration/cfg1",
+            "--json",
+        ],
+        vec![
+            "config",
+            "rename",
+            "--selection",
+            &sel_a,
+            "--id",
+            "/net/openvpn/v3/configuration/cfg1",
+            "--new-name",
+            "Renamed",
+            "--json",
+        ],
+    ];
+
+    for args in &machine_cmds {
+        let out = operettui_cmd(&home_dir, &xdg_dir)
+            .args(args)
+            .output()
+            .expect("run machine action");
+        assert!(
+            out.status.success(),
+            "args {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let inv_a = fs::read_to_string(&log_a).expect("read log_a");
+    assert!(!inv_a.contains("configs-list"));
+    assert!(!inv_a.contains("sessions-list"));
+
+    // Switch to target_b and retry stale target_a machine actions
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &target_b);
+    for args in &machine_cmds {
+        let out = operettui_cmd(&home_dir, &xdg_dir)
+            .args(args)
+            .output()
+            .expect("run stale machine action");
+        assert!(!out.status.success(), "args {args:?} should fail stale");
+        let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("parse err");
+        assert_eq!(env.code, "stale_selection");
+    }
+    assert!(
+        !log_b.exists(),
+        "target_b must not be invoked on stale action"
     );
 }
 

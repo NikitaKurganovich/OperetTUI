@@ -18,7 +18,8 @@ use serde_json::value::RawValue;
 use operettui_core::service::StatusSnapshot as VpnStatus;
 
 use operettui_core::domain::{
-    BackendCapabilities, ConfigAcl, ConfigProfile, Session, SessionStats, SessionStatusKind,
+    BackendCapabilities, BackendProbe, ConfigAcl, ConfigProfile, Session, SessionStats,
+    SessionStatusKind,
 };
 
 /// ACL metadata as exposed in `status --json`.
@@ -242,6 +243,8 @@ impl From<BackendCapabilities> for BackendCapabilitiesDto {
 pub struct StatusSnapshot {
     pub version: Option<String>,
     pub backend: String,
+    #[serde(default)]
+    pub selection_identity: String,
     pub capabilities: BackendCapabilitiesDto,
     pub configs: Vec<ConfigProfileDto>,
     pub sessions: Vec<SessionDto>,
@@ -281,6 +284,7 @@ impl From<&VpnStatus> for StatusSnapshot {
         Self {
             version: snap.version.as_ref().ok().cloned(),
             backend: snap.backend.to_string(),
+            selection_identity: snap.selection_identity.as_str().to_string(),
             capabilities: snap.capabilities.into(),
             configs: configs.iter().map(ConfigProfileDto::from).collect(),
             sessions: sessions.iter().map(SessionDto::from).collect(),
@@ -316,4 +320,80 @@ pub struct CommandOutcome {
     pub action: String,
     pub target: String,
     pub message: String,
+}
+
+/// Structured error envelope emitted on stderr when `--json` is requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorEnvelope {
+    pub ok: bool,
+    pub code: String,
+    pub error: String,
+}
+
+impl ErrorEnvelope {
+    /// Builds an error envelope from a CLI error.
+    #[must_use]
+    pub fn from_error(err: &crate::error::Error) -> Self {
+        Self {
+            ok: false,
+            code: err.code().to_string(),
+            error: err.to_string(),
+        }
+    }
+}
+
+/// Backend readiness probe payload emitted by `backend show --probe --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendProbeDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub installed: bool,
+    pub client_identity: Option<String>,
+    pub service_context: Option<String>,
+    pub runtime_ready: bool,
+    pub readiness_error: Option<String>,
+    pub capabilities: BackendCapabilitiesDto,
+}
+
+impl From<&BackendProbe> for BackendProbeDto {
+    fn from(probe: &BackendProbe) -> Self {
+        Self {
+            backend: probe.backend.to_string(),
+            selection_identity: probe.selection_identity.as_str().to_string(),
+            installed: probe.installed,
+            client_identity: probe.client_identity.clone(),
+            service_context: probe.service_context.clone(),
+            runtime_ready: probe.runtime_ready,
+            readiness_error: probe.readiness_error.clone(),
+            capabilities: probe.capabilities.into(),
+        }
+    }
+}
+
+/// Active backend configuration emitted by `operettui backend show --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendShowDto {
+    pub config_path: String,
+    pub config_exists: bool,
+    pub schema_version: u32,
+    pub kind: String,
+    pub executable: String,
+    pub resolved_executable: String,
+    pub selection_identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe: Option<BackendProbeDto>,
+}
+
+/// Outcome emitted by `operettui backend use --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendUseOutcome {
+    pub ok: bool,
+    pub action: String,
+    pub target: String,
+    pub message: String,
+    pub config_path: String,
+    pub kind: String,
+    pub executable: String,
+    pub resolved_executable: String,
+    pub selection_identity: String,
 }

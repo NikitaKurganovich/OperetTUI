@@ -39,7 +39,19 @@ pub enum Commands {
     /// Start a VPN session from a configuration name or ID.
     Connect {
         /// Configuration profile name or ID.
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque configuration ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -47,7 +59,19 @@ pub enum Commands {
     /// Disconnect an active VPN session by ID, config name, or tunnel device.
     Disconnect {
         /// Session ID, configuration name, or interface (e.g. `tun0`).
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -55,7 +79,19 @@ pub enum Commands {
     /// Pause an active VPN session by ID, config name, or tunnel device.
     Pause {
         /// Session ID, configuration name, or interface (e.g. `tun0`).
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -63,7 +99,19 @@ pub enum Commands {
     /// Resume a paused VPN session by ID, config name, or tunnel device.
     Resume {
         /// Session ID, configuration name, or interface (e.g. `tun0`).
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -71,10 +119,27 @@ pub enum Commands {
     /// Restart an active VPN session by ID, config name, or tunnel device.
     Restart {
         /// Session ID, configuration name, or interface (e.g. `tun0`).
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Show or update the active persistent backend configuration.
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommands,
     },
     /// Import, remove, or rename configuration profiles.
     Config {
@@ -115,6 +180,41 @@ pub enum Commands {
     },
 }
 
+/// Show or update the active persistent backend configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum BackendCommands {
+    /// Show the active backend selection and optionally probe readiness.
+    Show {
+        /// Probe backend installation, client/service context, and runtime readiness.
+        #[arg(long)]
+        probe: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select and persist the active backend configuration.
+    Use {
+        /// Backend kind identifier (e.g. `openvpn3-linux`).
+        kind: String,
+        /// Executable path or command name for the selected backend.
+        #[arg(long, value_name = "PATH")]
+        executable: Option<PathBuf>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl BackendCommands {
+    /// Returns whether the backend subcommand was invoked with `--json`.
+    #[must_use]
+    pub const fn wants_json(&self) -> bool {
+        match self {
+            Self::Show { json, .. } | Self::Use { json, .. } => *json,
+        }
+    }
+}
+
 /// Subcommands under `operettui config`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ConfigCommands {
@@ -131,6 +231,9 @@ pub enum ConfigCommands {
         /// Tag to attach to the imported profile (repeatable).
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -138,7 +241,19 @@ pub enum ConfigCommands {
     /// Remove an imported configuration profile.
     Remove {
         /// Configuration ID or profile name.
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque configuration ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -146,9 +261,29 @@ pub enum ConfigCommands {
     /// Rename an imported configuration profile.
     Rename {
         /// Configuration ID or profile name.
-        target: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
         /// New profile name.
-        new_name: String,
+        #[arg(requires = "target", conflicts_with = "new_name_flag")]
+        new_name: Option<String>,
+        /// Opaque configuration ID for exact machine-driven dispatch.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires_all = ["selection", "new_name_flag"],
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
+        /// New profile name for machine-driven rename.
+        #[arg(
+            long = "new-name",
+            value_name = "NEW_NAME",
+            conflicts_with = "new_name"
+        )]
+        new_name_flag: Option<String>,
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -179,6 +314,7 @@ impl Commands {
             | Self::Resume { json, .. }
             | Self::Restart { json, .. }
             | Self::Update { json, .. } => *json,
+            Self::Backend { command } => command.wants_json(),
             Self::Config { command } => command.wants_json(),
         }
     }
@@ -282,7 +418,9 @@ mod tests {
         assert_eq!(
             cli2.command,
             Some(Commands::Connect {
-                target: "RackNerd".to_string(),
+                target: Some("RackNerd".to_string()),
+                id: None,
+                selection: None,
                 json: true
             })
         );
@@ -313,6 +451,7 @@ mod tests {
                     name: Some("Office".to_string()),
                     ephemeral: true,
                     tags: vec!["corp".to_string(), "eu".to_string()],
+                    selection: None,
                     json: true,
                 }
             })
@@ -330,7 +469,9 @@ mod tests {
             remove_cli.command,
             Some(Commands::Config {
                 command: ConfigCommands::Remove {
-                    target: "Office".to_string(),
+                    target: Some("Office".to_string()),
+                    id: None,
+                    selection: None,
                     json: true,
                 }
             })
@@ -349,8 +490,11 @@ mod tests {
             rename_cli.command,
             Some(Commands::Config {
                 command: ConfigCommands::Rename {
-                    target: "Office".to_string(),
-                    new_name: "WorkVPN".to_string(),
+                    target: Some("Office".to_string()),
+                    new_name: Some("WorkVPN".to_string()),
+                    id: None,
+                    selection: None,
+                    new_name_flag: None,
                     json: true,
                 }
             })
@@ -366,5 +510,179 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_machine_action_forms_and_rejects_invalid_combinations() {
+        let connect = Cli::try_parse_from([
+            "operettui",
+            "connect",
+            "--selection",
+            "sel:1",
+            "--id",
+            "cfg:1",
+            "--json",
+        ])
+        .expect("machine connect parses");
+        assert_eq!(
+            connect.command,
+            Some(Commands::Connect {
+                target: None,
+                id: Some("cfg:1".to_string()),
+                selection: Some("sel:1".to_string()),
+                json: true,
+            })
+        );
+
+        let disconnect = Cli::try_parse_from([
+            "operettui",
+            "disconnect",
+            "--selection",
+            "sel:1",
+            "--id",
+            "ses:1",
+            "--json",
+        ])
+        .expect("machine disconnect parses");
+        assert_eq!(
+            disconnect.command,
+            Some(Commands::Disconnect {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("sel:1".to_string()),
+                json: true,
+            })
+        );
+
+        let remove = Cli::try_parse_from([
+            "operettui",
+            "config",
+            "remove",
+            "--selection",
+            "sel:1",
+            "--id",
+            "cfg:1",
+            "--json",
+        ])
+        .expect("machine config remove parses");
+        assert_eq!(
+            remove.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Remove {
+                    target: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some("sel:1".to_string()),
+                    json: true,
+                }
+            })
+        );
+
+        let rename = Cli::try_parse_from([
+            "operettui",
+            "config",
+            "rename",
+            "--selection",
+            "sel:1",
+            "--id",
+            "cfg:1",
+            "--new-name",
+            "New",
+            "--json",
+        ])
+        .expect("machine config rename parses");
+        assert_eq!(
+            rename.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Rename {
+                    target: None,
+                    new_name: None,
+                    id: Some("cfg:1".to_string()),
+                    selection: Some("sel:1".to_string()),
+                    new_name_flag: Some("New".to_string()),
+                    json: true,
+                }
+            })
+        );
+
+        let import = Cli::try_parse_from([
+            "operettui",
+            "config",
+            "import",
+            "file.ovpn",
+            "--selection",
+            "sel:1",
+            "--json",
+        ])
+        .expect("machine config import parses");
+        assert_eq!(
+            import.command,
+            Some(Commands::Config {
+                command: ConfigCommands::Import {
+                    file: PathBuf::from("file.ovpn"),
+                    name: None,
+                    ephemeral: false,
+                    tags: Vec::new(),
+                    selection: Some("sel:1".to_string()),
+                    json: true,
+                }
+            })
+        );
+
+        assert!(Cli::try_parse_from(["operettui", "connect", "--id", "cfg:1"]).is_err());
+        assert!(Cli::try_parse_from(["operettui", "connect", "--selection", "sel:1"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "operettui",
+                "connect",
+                "Office",
+                "--selection",
+                "sel:1",
+                "--id",
+                "cfg:1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_backend_subcommands_and_wants_json() {
+        let show = Cli::try_parse_from(["operettui", "backend", "show", "--probe", "--json"])
+            .expect("backend show parses");
+        assert_eq!(
+            show.command,
+            Some(Commands::Backend {
+                command: BackendCommands::Show {
+                    probe: true,
+                    json: true,
+                }
+            })
+        );
+        assert!(show.command.as_ref().is_some_and(Commands::wants_json));
+
+        let show_text =
+            Cli::try_parse_from(["operettui", "backend", "show"]).expect("backend show text");
+        assert!(!show_text.command.as_ref().is_some_and(Commands::wants_json));
+
+        let use_cmd = Cli::try_parse_from([
+            "operettui",
+            "backend",
+            "use",
+            "openvpn3-linux",
+            "--executable",
+            "/usr/bin/openvpn3",
+            "--json",
+        ])
+        .expect("backend use parses");
+        assert_eq!(
+            use_cmd.command,
+            Some(Commands::Backend {
+                command: BackendCommands::Use {
+                    kind: "openvpn3-linux".to_string(),
+                    executable: Some(PathBuf::from("/usr/bin/openvpn3")),
+                    json: true,
+                }
+            })
+        );
+        assert!(use_cmd.command.as_ref().is_some_and(Commands::wants_json));
     }
 }

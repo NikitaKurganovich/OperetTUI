@@ -6,6 +6,8 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
+use operettui_core::domain::SelectionIdentity;
+
 /// Filesystem operations required by the import flow.
 pub trait ImportPathPort: Send + Sync + Debug {
     /// Returns the user's home directory, if discoverable.
@@ -65,5 +67,34 @@ impl ImportPathPort for NullImportPaths {
 
     fn validate_import_file(&self, path: &Path) -> Result<(), String> {
         Err(format!("File not found: {}", path.display()))
+    }
+}
+
+/// Result of checking whether the persistent active backend selection matches startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionStatus {
+    Unchanged,
+    Changed {
+        expected: SelectionIdentity,
+        actual: SelectionIdentity,
+        backend_kind: String,
+    },
+    Invalid {
+        message: String,
+    },
+}
+
+/// Port allowing the TUI runner to detect external backend configuration changes.
+pub trait SelectionWatcherPort: Send + Sync {
+    fn check_selection(&self, startup_identity: &SelectionIdentity) -> SelectionStatus;
+}
+
+/// Default watcher that assumes the selection never changes externally.
+#[derive(Debug, Default)]
+pub struct StaticSelectionWatcher;
+
+impl SelectionWatcherPort for StaticSelectionWatcher {
+    fn check_selection(&self, _startup_identity: &SelectionIdentity) -> SelectionStatus {
+        SelectionStatus::Unchanged
     }
 }

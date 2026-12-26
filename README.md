@@ -18,7 +18,7 @@ A terminal user interface (TUI) and headless CLI for managing [OpenVPN 3 Linux](
 ## Prerequisites
 
 - **Linux** with `openvpn3` CLI (`openvpn3-linux`) installed and running D-Bus services (`net.openvpn.v3.*`).
-- **Rust toolchain** `1.88+` (Edition 2024).
+- **Rust toolchain** `1.89+` (Edition 2024).
 
 ## Installation
 
@@ -69,26 +69,72 @@ cargo run --
 
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
-| `--openvpn3-bin <PATH>` | `OPENVPN3_BIN` | `openvpn3` | Path or executable name of the `openvpn3` CLI |
 | `--refresh-ms <MS>` | — | `2000` | Background polling interval in ms (minimum `250`) |
 | `--log-level <LEVEL>` | — | `4` | Verbosity passed to `openvpn3 log --log-level` (`0..=6`) |
 | `-h`, `--help` | — | — | Print help |
 | `-V`, `--version` | — | — | Print version |
 
+> **Legacy override migration**: `--openvpn3-bin` and `OPENVPN3_BIN` are no longer accepted on VPN commands and fail with error code `legacy_override`. Persist your backend executable instead with:
+>
+> ```bash
+> operettui backend use openvpn3-linux --executable /path/to/openvpn3
+> ```
+>
+> `--help`, `--version`, `update --check`, and `backend use` remain usable while `OPENVPN3_BIN` is set in the environment so you can migrate cleanly.
+
+### Persistent Backend Configuration
+
+OperetTUI stores its single active backend selection in a persistent TOML file shared by the CLI, TUI, and Omarchy Shell extension:
+
+- **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/operettui/config.toml`
+- **macOS**: `$HOME/Library/Application Support/operettui/config.toml`
+- **Windows**: `%APPDATA%\operettui\config.toml` (falling back to `%USERPROFILE%\AppData\Roaming\operettui\config.toml`)
+
+On Unix, the config directory is created with mode `0700` and `config.toml` is written atomically with mode `0600`. When no config file exists, OperetTUI defaults to `openvpn3-linux` with executable `openvpn3`.
+
+```toml
+schema_version = 1
+
+[backend]
+kind = "openvpn3-linux"
+executable = "openvpn3"
+```
+
+Relative `executable` paths inside `config.toml` resolve relative to the directory containing `config.toml`. When passed via `operettui backend use <kind> --executable <PATH>`, relative paths are normalized relative to the caller's current working directory before being saved.
+
+### Backend & Headless Subcommands
+
 Headless subcommands (all support `--json`):
 
 ```bash
+operettui backend show [--probe] [--json]
+operettui backend use <kind> [--executable <PATH>] [--json]
 operettui status --json [--no-stats]
 operettui connect <config-name-or-path> [--json]
+operettui connect --selection <selection-id> --id <opaque-id> [--json]
 operettui pause <session-path-name-or-device> [--json]
+operettui pause --selection <selection-id> --id <opaque-id> [--json]
 operettui resume <session-path-name-or-device> [--json]
+operettui resume --selection <selection-id> --id <opaque-id> [--json]
 operettui restart <session-path-name-or-device> [--json]
+operettui restart --selection <selection-id> --id <opaque-id> [--json]
 operettui disconnect <session-path-name-or-device> [--json]
-operettui config import <file.ovpn> [--name <name>] [--ephemeral] [--tag <tag>...] [--json]
+operettui disconnect --selection <selection-id> --id <opaque-id> [--json]
+operettui config import <file.ovpn> [--selection <selection-id>] [--name <name>] [--ephemeral] [--tag <tag>...] [--json]
 operettui config remove <config-name-or-path> [--json]
+operettui config remove --selection <selection-id> --id <opaque-id> [--json]
 operettui config rename <config-name-or-path> <new-name> [--json]
+operettui config rename --selection <selection-id> --id <opaque-id> --new-name <name> [--json]
 operettui update [--check] [--force] [--with-omarchy] [--json]
 ```
+
+- `status --json` includes `selection_identity`, which identifies the active backend selection.
+- Machine actions pass `--selection <selection-id> --id <opaque-id>` (and `--new-name <name>` for `config rename`, `--selection <selection-id>` for `config import`). If the active backend selection has changed since the client last ran `status --json`, the command fails without side effects and emits the structured error envelope on stderr:
+  ```json
+  { "ok": false, "code": "stale_selection", "error": "..." }
+  ```
+- OpenVPN 3 Linux IDs are D-Bus object paths under `/net/openvpn/v3/configuration/...` and `/net/openvpn/v3/sessions/...`. They are validated by the OpenVPN 3 daemon's ACLs and existence checks on every call.
+- If `config.toml` changes or becomes invalid while the TUI is running, restart the TUI to pick up the updated backend selection.
 
 ## Omarchy Shell Bar Extension
 
@@ -150,7 +196,10 @@ composes the selected backend, CLI presentation, and optional TUI.
 Cargo.toml                      # Workspace and default-enabled tui feature
 src/
   main.rs                       # Composition root
-  openvpn3_options.rs           # Legacy OpenVPN 3 argument compatibility
+  lib.rs                        # Config, options, and registry modules
+  config.rs                     # Persistent TOML v1 config loading and atomic updates
+  options.rs                    # Runtime options and legacy override migration checks
+  registry.rs                   # Backend factory registry and active-only wiring
 crates/
   core/src/
     backend.rs                  # VpnBackend and fallible live LogStream
@@ -162,7 +211,7 @@ crates/
   tui/src/
     app/                        # TUI state and commands/events
     key.rs                      # Internal key representation
-    ports.rs                    # Import path interface for the state machine
+    ports.rs                    # Import path and selection watcher ports for the state machine
     input.rs                    # Crossterm mapping
     paths.rs                    # Native import path handling
     runner.rs                   # Event loop using the shared VpnService
@@ -193,10 +242,10 @@ cargo run -p operettui --no-default-features -- status --json
 
 The default build keeps bare `operettui` as the TUI entry point. A CLI-only
 build requires a subcommand. Installers and self-update still use the default
-full build. This version uses OpenVPN 3 Linux. Backend switching remains
-follow-up work. The [architecture plan](docs/CLI_FIRST_ARCHITECTURE_PLAN.md)
-defines one active backend shared by the CLI, TUI, and Omarchy. To switch,
-users will edit OperetTUI config or use a built-in command that updates it.
+full build. Persistent config selection and `operettui backend show|use` are
+implemented with OpenVPN 3 Linux as the current production adapter. Additional
+adapters such as OpenVPN 2 Community and OpenVPN Connect remain follow-up work;
+see the [architecture plan](docs/CLI_FIRST_ARCHITECTURE_PLAN.md).
 
 ## Development Checks
 
@@ -207,6 +256,9 @@ cargo test --workspace --all-targets
 cargo clippy -p operettui --no-default-features --all-targets -- -D warnings
 cargo test -p operettui --no-default-features --all-targets
 node --test extensions/omarchy-shell/tests/model.test.mjs
+cargo build -p operettui
+cargo build -p operettui --no-default-features --target-dir target-cli-only
+OPERETTUI_BIN=target/debug/operettui OPERETTUI_CLI_ONLY_BIN=target-cli-only/debug/operettui node --test extensions/omarchy-shell/tests/cli_contract.test.mjs
 bash -n install.sh extensions/omarchy-shell/install.sh && bash tests/install_scripts.sh
 ```
 

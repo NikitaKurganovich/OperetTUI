@@ -5,8 +5,8 @@ use futures::future::join_all;
 
 use crate::backend::{LogStream, VpnBackend};
 use crate::domain::{
-    ActionOutcome, BackendCapabilities, ConfigId, ConfigProfile, ImportConfigRequest,
-    ImportedConfig, Session, SessionAction, SessionId, SessionStats,
+    ActionOutcome, BackendCapabilities, BackendProbe, ConfigId, ConfigProfile, ImportConfigRequest,
+    ImportedConfig, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
 };
 use crate::error::{Error, Result};
 
@@ -29,6 +29,7 @@ pub struct Inventory {
 #[derive(Debug)]
 pub struct StatusSnapshot {
     pub backend: &'static str,
+    pub selection_identity: SelectionIdentity,
     pub capabilities: BackendCapabilities,
     pub version: Result<String>,
     pub inventory: Inventory,
@@ -46,6 +47,32 @@ impl VpnService {
     #[must_use]
     pub fn new(backend: Arc<dyn VpnBackend>) -> Self {
         Self { backend }
+    }
+
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
+    #[must_use]
+    pub fn selection_identity(&self) -> SelectionIdentity {
+        self.backend.selection_identity()
+    }
+
+    pub fn verify_selection(&self, expected: &SelectionIdentity) -> Result<()> {
+        let actual = self.selection_identity();
+        if actual == *expected {
+            Ok(())
+        } else {
+            Err(Error::StaleSelection {
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+            })
+        }
+    }
+
+    pub async fn probe(&self) -> BackendProbe {
+        self.backend.probe().await
     }
 
     #[must_use]
@@ -165,6 +192,7 @@ impl VpnService {
 
         Ok(StatusSnapshot {
             backend: self.backend.backend_name(),
+            selection_identity: self.selection_identity(),
             capabilities,
             version,
             inventory,

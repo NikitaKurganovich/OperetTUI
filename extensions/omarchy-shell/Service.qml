@@ -17,6 +17,8 @@ Item {
   property bool sessionsAvailable: false
   property string version: ""
   property string backend: ""
+  property string selectionIdentity: ""
+  property string staleSelectionMessage: "Backend selection changed — refreshing…"
   property var capabilities: ({
     pauseResume: true,
     restart: true,
@@ -59,6 +61,8 @@ Item {
   property string _configsSig: "[]"
   property string _sessionsSig: "[]"
   property string _statusBin: ""
+  property int _pollGeneration: 0
+  property int _statusPollGen: 0
   property string _statusOutput: ""
   property string _statusError: ""
   property string _actionOutput: ""
@@ -71,6 +75,7 @@ Item {
 
   signal filePickerUnavailable()
   signal filePicked(string filePath)
+  signal selectionChanged(string newIdentity)
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -87,6 +92,8 @@ Item {
 
   onResolvedBinChanged: {
     _statusBin = ""
+    _pollGeneration += 1
+    selectionIdentity = ""
     configsAvailable = false
     sessionsAvailable = false
     probeDone = false
@@ -118,6 +125,8 @@ Item {
     _statusOutput = ""
     _statusError = ""
     _statusBin = root.resolvedBin
+    _pollGeneration += 1
+    _statusPollGen = _pollGeneration
     var args = [_statusBin, "status", "--json"]
     if (!forceStats && !root.panelOpen) args.push("--no-stats")
     statusProcess.command = args
@@ -127,6 +136,33 @@ Item {
 
   function currentId(items, id) {
     return items.some(function(item) { return item.path === id })
+  }
+
+  function invalidateForSelectionChange(message) {
+    var msg = message || root.staleSelectionMessage
+    configsAvailable = false
+    sessionsAvailable = false
+    selectionIdentity = ""
+    _pollGeneration += 1
+    lastError = msg
+    actionStatus = msg
+    actionStatusTimer.restart()
+    root.selectionChanged("")
+    if (actionProcess.running) delayedRefresh.restart()
+    else refresh(true)
+  }
+
+  function resolveActionSelection(expectedSelection) {
+    var active = Model.selectionId(root.selectionIdentity)
+    if (!active) return ""
+    if (expectedSelection !== undefined && expectedSelection !== null && expectedSelection !== "") {
+      var expected = Model.selectionId(expectedSelection)
+      if (!expected || expected !== active) {
+        invalidateForSelectionChange(root.staleSelectionMessage)
+        return ""
+      }
+    }
+    return active
   }
 
   function runAction(args, statusLabel) {
@@ -143,34 +179,62 @@ Item {
     return true
   }
 
-  function connectProfile(configPath, label) {
+  function connectProfile(configPath, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
     if (!configsAvailable || !currentId(configs, configPath)) return false
-    return runAction(["connect", String(configPath), "--json"], label || "")
+    var built = Model.buildConnectArgs(configPath, sel)
+    if (!built.ok) return false
+    return runAction(built.args, label || "")
   }
 
-  function disconnectSession(sessionPath, label) {
+  function disconnectSession(sessionPath, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
     if (!sessionsAvailable || !currentId(sessions, sessionPath)) return false
-    return runAction(["disconnect", String(sessionPath), "--json"], label || "")
+    var built = Model.buildSessionActionArgs("disconnect", sessionPath, sel)
+    if (!built.ok) return false
+    return runAction(built.args, label || "")
   }
 
-  function pauseSession(sessionPath, label) {
+  function pauseSession(sessionPath, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
     if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.pauseResume) return false
-    return runAction(["pause", String(sessionPath), "--json"], label || "")
+    var built = Model.buildSessionActionArgs("pause", sessionPath, sel)
+    if (!built.ok) return false
+    return runAction(built.args, label || "")
   }
 
-  function resumeSession(sessionPath, label) {
+  function resumeSession(sessionPath, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
     if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.pauseResume) return false
-    return runAction(["resume", String(sessionPath), "--json"], label || "")
+    var built = Model.buildSessionActionArgs("resume", sessionPath, sel)
+    if (!built.ok) return false
+    return runAction(built.args, label || "")
   }
 
-  function restartSession(sessionPath, label) {
+  function restartSession(sessionPath, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
     if (!sessionsAvailable || !currentId(sessions, sessionPath) || !capabilities.restart) return false
-    return runAction(["restart", String(sessionPath), "--json"], label || "")
+    var built = Model.buildSessionActionArgs("restart", sessionPath, sel)
+    if (!built.ok) return false
+    return runAction(built.args, label || "")
   }
 
-  function importConfig(filePath, name, persistent, label) {
-    if (!installed || busy || !configsAvailable || !capabilities.importConfig) return false
-    var built = Model.buildImportArgs(filePath, name, persistent)
+  function importConfig(filePath, name, persistent, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
+    if (!configsAvailable || !capabilities.importConfig) return false
+    var built = Model.buildImportArgs(filePath, name, persistent, sel)
     if (!built.ok) {
       root.lastError = built.error
       root.actionStatus = built.error
@@ -180,10 +244,13 @@ Item {
     return runAction(built.args, label || "")
   }
 
-  function removeConfig(configTarget, label) {
-    if (!installed || busy || !configsAvailable || !sessionsAvailable
+  function removeConfig(configTarget, label, expectedSelection) {
+    if (!installed || busy) return false
+    var sel = resolveActionSelection(expectedSelection)
+    if (!sel) return false
+    if (!configsAvailable || !sessionsAvailable
         || !capabilities.removeConfig || !currentId(configs, configTarget)) return false
-    var built = Model.buildRemoveArgs(configTarget)
+    var built = Model.buildRemoveArgs(configTarget, sel)
     if (!built.ok) {
       root.lastError = built.error
       root.actionStatus = built.error
@@ -206,21 +273,23 @@ Item {
   function toggleSessionPause(session, pauseLabel, resumeLabel) {
     if (!session) return
     var target = session.path
-    if (session.statusKind === "Paused") resumeSession(target, resumeLabel)
-    else pauseSession(target, pauseLabel)
+    var expectedSel = session.selectionIdentity || root.selectionIdentity
+    if (session.statusKind === "Paused") resumeSession(target, resumeLabel, expectedSel)
+    else pauseSession(target, pauseLabel, expectedSel)
   }
 
   function quickToggle(labels) {
     if (busy) return false
     var action = Model.pickQuickToggleAction({
       sessions: sessions, configs: configs, capabilities: capabilities,
-      configsAvailable: configsAvailable, sessionsAvailable: sessionsAvailable
+      configsAvailable: configsAvailable, sessionsAvailable: sessionsAvailable,
+      selectionIdentity: selectionIdentity
     })
     if (!action) return false
     var l = labels || {}
-    if (action.kind === "disconnect") return disconnectSession(action.target, l.disconnecting || "")
-    if (action.kind === "resume") return resumeSession(action.target, l.resuming || "")
-    return connectProfile(action.target, l.connecting || "")
+    if (action.kind === "disconnect") return disconnectSession(action.target, l.disconnecting || "", action.selectionIdentity)
+    if (action.kind === "resume") return resumeSession(action.target, l.resuming || "", action.selectionIdentity)
+    return connectProfile(action.target, l.connecting || "", action.selectionIdentity)
   }
 
   function openTui() {
@@ -234,13 +303,14 @@ Item {
     sessionsAvailable = false
 
     if (exitCode !== 0) {
-      var errMsg = Model.clampString(rawStderr || rawStdout, 200)
-      try {
-        var errJson = JSON.parse(rawStderr || "{}")
-        if (errJson && errJson.error) errMsg = Model.clampString(errJson.error, 200)
-      } catch (e) {}
+      var parsedErr = Model.parseErrorPayload(rawStderr, rawStdout)
+      var errMsg = parsedErr.message
       if (/not found/i.test(errMsg) && /operettui/i.test(errMsg)) {
         installed = false
+      }
+      if (root.selectionIdentity !== "") {
+        root.selectionIdentity = ""
+        root.selectionChanged("")
       }
       lastError = errMsg || "Status command failed"
       return
@@ -248,14 +318,20 @@ Item {
 
     var parsed = Model.parseStatusPayload(rawStdout)
     if (!parsed.ok) {
+      if (root.selectionIdentity !== "") {
+        root.selectionIdentity = ""
+        root.selectionChanged("")
+      }
       lastError = parsed.error
       return
     }
 
     var data = parsed.data
+    var selChanged = root.selectionIdentity !== "" && data.selectionIdentity !== root.selectionIdentity
     installed = true
     version = data.version
     backend = data.backend
+    selectionIdentity = data.selectionIdentity
     capabilities = data.capabilities
     stats = data.stats
     connectedCount = data.connectedCount
@@ -275,6 +351,7 @@ Item {
     }
     configsAvailable = data.configsAvailable
     sessionsAvailable = data.sessionsAvailable
+    if (selChanged) root.selectionChanged(data.selectionIdentity)
   }
 
   Timer {
@@ -305,6 +382,8 @@ Item {
     repeat: false
     onTriggered: {
       root._statusBin = ""
+      root._pollGeneration += 1
+      root.selectionIdentity = ""
       if (statusProcess.running) statusProcess.running = false
       root.refreshing = false
       root.configsAvailable = false
@@ -332,6 +411,8 @@ Item {
       root.installed = (exitCode === 0)
       if (root.installed) root.refresh(root.panelOpen)
       else {
+        root._pollGeneration += 1
+        root.selectionIdentity = ""
         root._configsSig = "[]"
         root._sessionsSig = "[]"
         root.configsAvailable = false
@@ -354,8 +435,11 @@ Item {
     onExited: function(exitCode) {
       var stdout = String(statusStdout.text || root._statusOutput || "")
       var stderr = String(statusStderr.text || root._statusError || "")
-      if (root._statusBin === root.resolvedBin) root.applyStatus(stdout, stderr, exitCode)
-      else root.refreshing = false
+      if (root._statusBin === root.resolvedBin && root._statusPollGen === root._pollGeneration) {
+        root.applyStatus(stdout, stderr, exitCode)
+      } else {
+        root.refreshing = false
+      }
       if (root._pendingFullStats) {
         root._pendingFullStats = false
         root.refresh(true)
@@ -374,12 +458,12 @@ Item {
       var stdout = String(actionStdout.text || root._actionOutput || "")
       var stderr = String(actionStderr.text || root._actionError || "")
       if (exitCode !== 0) {
-        var msg = Model.clampString(stderr || stdout, 200)
-        try {
-          var errJson = JSON.parse(stderr || "{}")
-          if (errJson && errJson.error) msg = Model.clampString(errJson.error, 200)
-        } catch (e) {}
-        root.lastError = msg || "Action failed"
+        var parsedErr = Model.parseErrorPayload(stderr, stdout)
+        if (parsedErr.staleSelection) {
+          root.invalidateForSelectionChange(root.staleSelectionMessage || parsedErr.message)
+          return
+        }
+        root.lastError = parsedErr.message || "Action failed"
         root.actionStatus = root.lastError
         actionStatusTimer.restart()
       } else {

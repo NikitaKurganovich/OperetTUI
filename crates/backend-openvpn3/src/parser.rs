@@ -309,6 +309,24 @@ pub fn parse_version_output(input: &str) -> String {
         .to_string()
 }
 
+/// Extracts the CLI version line and optional `OpenVPN core` line from `openvpn3 version` output.
+#[must_use]
+pub fn parse_version_details(stdout: &str) -> (String, Option<String>) {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let client_version = lines.next().unwrap_or_default().to_string();
+    let core_line = if client_version.contains("OpenVPN core") {
+        Some(client_version.clone())
+    } else {
+        lines
+            .find(|line| line.contains("OpenVPN core"))
+            .map(str::to_string)
+    };
+    (client_version, core_line)
+}
+
 /// Parses the D-Bus configuration path printed by `openvpn3 config-import`.
 pub fn parse_config_import_output(input: &str) -> Result<String> {
     const DBUS_PREFIX: &str = "/net/openvpn/v3/configuration/";
@@ -590,6 +608,31 @@ Connected to: tcp:10.0.0.1:443
             parse_version_output("OpenVPN3/Linux v27.1 (openvpn3)\nOpenVPN core 3.11.7\n"),
             "OpenVPN3/Linux v27.1 (openvpn3)"
         );
+    }
+
+    #[test]
+    fn parses_version_details_variants() {
+        assert_eq!(
+            parse_version_details(
+                "OpenVPN3/Linux v27.1 (openvpn3)\nOpenVPN core 3.11.7 linux x86_64 64-bit\n"
+            ),
+            (
+                "OpenVPN3/Linux v27.1 (openvpn3)".to_string(),
+                Some("OpenVPN core 3.11.7 linux x86_64 64-bit".to_string())
+            )
+        );
+        assert_eq!(
+            parse_version_details("OpenVPN core 3.11.7 linux x86_64 64-bit\n"),
+            (
+                "OpenVPN core 3.11.7 linux x86_64 64-bit".to_string(),
+                Some("OpenVPN core 3.11.7 linux x86_64 64-bit".to_string())
+            )
+        );
+        assert_eq!(
+            parse_version_details("OpenVPN3/Linux v27.1 (openvpn3)\n"),
+            ("OpenVPN3/Linux v27.1 (openvpn3)".to_string(), None)
+        );
+        assert_eq!(parse_version_details("   \n\n"), (String::new(), None));
     }
 
     #[test]

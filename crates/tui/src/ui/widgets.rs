@@ -85,7 +85,9 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     render_footer(frame, root[2], app);
 
-    if let Some(modal) = app.import_modal() {
+    if let Some(message) = app.selection_changed() {
+        render_selection_changed_modal(frame, area, message);
+    } else if let Some(modal) = app.import_modal() {
         render_import_modal(frame, area, modal, app.import_paths());
     } else if let Some(confirm) = app.confirm() {
         render_confirm_modal(frame, area, confirm);
@@ -650,6 +652,36 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let hints = format!(" {} ", parts.join(" │ "));
 
     frame.render_widget(Paragraph::new(Span::styled(hints, theme::MUTED)), area);
+}
+
+fn render_selection_changed_modal(frame: &mut Frame<'_>, area: Rect, message: &str) {
+    let popup = centered_rect(64, 9, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::MODAL_BORDER)
+        .title(Span::styled(
+            " Backend Selection Changed ",
+            theme::TITLE_FOCUSED,
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text = vec![
+        Line::from(Span::styled(message.to_string(), theme::VALUE)),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press q or Ctrl+C to quit and restart OperetTUI.",
+            theme::ACCENT,
+        )),
+    ];
+
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_import_modal(

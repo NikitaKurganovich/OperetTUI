@@ -227,3 +227,21 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
     assert!(remove_confirm_text.contains("Confirm Remove Config"));
     assert!(remove_confirm_text.contains("WARNING"));
 }
+
+#[test]
+fn renders_selection_changed_restart_prompt() {
+    let mut app = App::new();
+    let msg = "Active backend changed to `wireguard`. Polling and logs stopped; restart OperetTUI to use the new backend.";
+    let _ = app.mark_selection_changed(msg.to_string(), Instant::now());
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|frame| operettui_tui::ui::render(frame, &app))
+        .expect("draw selection changed modal");
+
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Backend Selection Changed"));
+    assert!(text.contains("wireguard"));
+    assert!(text.contains("Press q or Ctrl+C to quit"));
+}
