@@ -343,6 +343,7 @@ pub fn write_backend_selection(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
@@ -520,7 +521,7 @@ mod tests {
             loaded.backend.executable,
             Some(PathBuf::from("/usr/bin/openvpn3"))
         );
-        assert!(loaded.backend.extra.is_empty());
+        assert_eq!(loaded.backend.extra, BTreeMap::new());
 
         let raw = fs::read_to_string(&path).expect("read back");
         assert!(raw.contains("[ui]"));

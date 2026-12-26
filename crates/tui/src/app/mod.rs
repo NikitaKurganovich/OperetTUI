@@ -2190,12 +2190,12 @@ mod tests {
         );
 
         // tick() returns empty
-        assert!(app.tick(now).is_empty());
+        assert_eq!(app.tick(now), Vec::<BackendCommand>::new());
 
         // apply_backend_event() returns empty and does not mutate backend_version
         let event_cmds =
             app.apply_backend_event(BackendEvent::VersionLoaded(Ok("v99".to_string())), now);
-        assert!(event_cmds.is_empty());
+        assert_eq!(event_cmds, Vec::<BackendCommand>::new());
         assert!(app.version().is_none());
 
         // Non-quit keys are ignored
@@ -2207,20 +2207,23 @@ mod tests {
             KeyCode::Char('p'),
             KeyCode::Char('?'),
         ] {
-            assert!(app.handle_key(press(code)).is_empty());
+            assert_eq!(app.handle_key(press(code)), Vec::<BackendCommand>::new());
             assert!(!app.should_quit());
         }
 
         // 'q' requests quit
-        assert!(app.handle_key(press(KeyCode::Char('q'))).is_empty());
+        assert_eq!(
+            app.handle_key(press(KeyCode::Char('q'))),
+            Vec::<BackendCommand>::new()
+        );
         assert!(app.should_quit());
 
         // Ctrl+C also requests quit
         let mut app2 = App::new();
         let _ = app2.mark_selection_changed("changed".to_string(), now);
-        assert!(
-            app2.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
-                .is_empty()
+        assert_eq!(
+            app2.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Vec::<BackendCommand>::new()
         );
         assert!(app2.should_quit());
     }

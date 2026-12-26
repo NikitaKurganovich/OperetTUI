@@ -1756,7 +1756,7 @@ async fn registry_isolation_and_colliding_id_stale_selection_across_two_fake_kin
     let (beta_loaded, _beta_spec, beta_vpn) = registry
         .validate_and_save_selection(&config_path, "fake-beta", None, dir.path())
         .expect("switch to beta");
-    assert!(beta_loaded.backend.extra.is_empty());
+    assert_eq!(beta_loaded.backend.extra, BTreeMap::new());
 
     // Leaving alpha_only on a manual beta config fails resolve with InvalidConfig
     let bad_beta = LoadedConfig {

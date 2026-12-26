@@ -782,7 +782,10 @@ mod tests {
                 Error::Core(CoreError::UnsupportedOperation { .. })
             ));
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
 
         let session_id = SessionId::new("session:already-selected");
         let config_id = ConfigId::new("config:already-selected");
@@ -809,7 +812,10 @@ mod tests {
                 Err(CoreError::UnsupportedOperation { .. })
             ));
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]
@@ -1158,6 +1164,9 @@ mod tests {
             assert!(matches!(err, Error::Core(CoreError::StaleSelection { .. })));
             assert_eq!(err.code(), "stale_selection");
         }
-        assert!(backend.calls.lock().expect("calls lock").is_empty());
+        assert_eq!(
+            *backend.calls.lock().expect("calls lock"),
+            Vec::<String>::new()
+        );
     }
 }
