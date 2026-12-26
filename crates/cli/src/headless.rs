@@ -1,11 +1,50 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::{ErrorKind, Write};
+
+use futures::StreamExt as _;
+
 use crate::cli::{Commands, ConfigCommands};
 use crate::error::{Error, Result};
-use crate::output::{CommandOutcome, StatusSnapshot as StatusSnapshotDto};
+use crate::output::{
+    CommandOutcome, ConfigProfileDto, ConfigsListDto, LogHistoryDto, LogRecordDto, SessionDto,
+    SessionStatsDto, SessionsListDto, StatsReportDto, StatusSnapshot as StatusSnapshotDto,
+};
 use crate::update::UpdateOptions;
 use operettui_core::domain::{
-    ConfigId, ImportConfigRequest, SelectionIdentity, SessionAction, SessionId,
+    ConfigId, ImportConfigRequest, LogEntry, SelectionIdentity, SessionAction, SessionId,
+    SessionStatusKind,
 };
+use operettui_core::error::Error as CoreError;
 use operettui_core::service::{StatusSnapshot, Target, VpnService};
+
+const DEFAULT_LOG_HISTORY_LINES: usize = 100;
+
+/// Termination signal that cancelled a live `logs --follow` session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelSignal {
+    SigInt,
+    SigTerm,
+}
+
+/// Normal termination reason returned by [`execute_logs_follow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowExit {
+    CleanEof,
+    BrokenPipe,
+    Cancelled(CancelSignal),
+}
+
+/// Parameters for streaming live logs through [`execute_logs_follow`].
+#[derive(Debug, Clone)]
+pub struct LogsFollowRequest {
+    pub target: Option<String>,
+    pub id: Option<String>,
+    pub selection: Option<String>,
+    pub lines: Option<usize>,
+    pub log_level: u8,
+    pub json: bool,
+}
 
 enum ResolvedTarget<Id> {
     Id(Id),
@@ -60,6 +99,68 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
                 serialize_json(&StatusSnapshotDto::from(&snapshot))
             } else {
                 Ok(format_status_text(&snapshot))
+            }
+        }
+        Commands::Configs { json } => execute_list_configs(vpn, json).await,
+        Commands::Sessions { json } => execute_list_sessions(vpn, json).await,
+        Commands::Stats {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            execute_stats(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                json,
+            )
+            .await
+        }
+        Commands::Logs {
+            target,
+            id,
+            selection,
+            follow,
+            lines,
+            json,
+        } => {
+            if follow {
+                return Err(Error::InvalidInput(
+                    "live log streaming must be executed through execute_logs_follow".to_string(),
+                ));
+            }
+            let resolved: ResolvedTarget<SessionId> =
+                resolve_action_target(vpn, target.as_deref(), id.as_deref(), selection.as_deref())?;
+            let (session_id, entries) = vpn
+                .log_history_for(
+                    resolved.as_target(),
+                    lines.unwrap_or(DEFAULT_LOG_HISTORY_LINES),
+                )
+                .await?;
+            if json {
+                let backend = vpn.backend_name();
+                let sel = vpn.selection_identity().as_str().to_string();
+                let session = session_id.as_str().to_string();
+                let dto = LogHistoryDto {
+                    backend: backend.to_string(),
+                    selection_identity: sel.clone(),
+                    session: session.clone(),
+                    entries: entries
+                        .iter()
+                        .map(|entry| {
+                            LogRecordDto::log(backend, sel.as_str(), session.as_str(), entry)
+                        })
+                        .collect(),
+                };
+                serialize_json(&dto)
+            } else {
+                Ok(entries
+                    .into_iter()
+                    .map(|entry| entry.raw)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
             }
         }
         Commands::Connect {
@@ -165,8 +266,245 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
     }
 }
 
+/// Streams live logs (and optional history prefix) as NDJSON or raw lines until EOF,
+/// broken pipe, error, or cancellation.
+pub async fn execute_logs_follow<W, C>(
+    vpn: &VpnService,
+    req: LogsFollowRequest,
+    writer: &mut W,
+    cancel: C,
+) -> Result<FollowExit>
+where
+    W: Write,
+    C: Future<Output = CancelSignal>,
+{
+    let resolved: ResolvedTarget<SessionId> = resolve_action_target(
+        vpn,
+        req.target.as_deref(),
+        req.id.as_deref(),
+        req.selection.as_deref(),
+    )?;
+
+    let caps = vpn.capabilities();
+    if req.lines.is_some() && !caps.log_history {
+        return Err(Error::Core(CoreError::UnsupportedOperation {
+            operation: "log-history".to_string(),
+        }));
+    }
+    if !caps.live_logs {
+        return Err(Error::Core(CoreError::UnsupportedOperation {
+            operation: "logs".to_string(),
+        }));
+    }
+
+    let backend = vpn.backend_name();
+    let sel = vpn.selection_identity().as_str().to_string();
+
+    let (session_id, mut stream) = if let Some(lines) = req.lines {
+        let (resolved_id, entries) = vpn.log_history_for(resolved.as_target(), lines).await?;
+        for entry in &entries {
+            if !write_log_entry(writer, backend, &sel, resolved_id.as_str(), entry, req.json)? {
+                return Ok(FollowExit::BrokenPipe);
+            }
+        }
+        let live = vpn.stream_logs(&resolved_id, req.log_level).await?;
+        (resolved_id, live)
+    } else {
+        vpn.stream_logs_for(resolved.as_target(), req.log_level)
+            .await?
+    };
+
+    tokio::pin!(cancel);
+    loop {
+        tokio::select! {
+            biased;
+            sig = &mut cancel => {
+                drop(stream);
+                let _ = writer.flush();
+                tokio::task::yield_now().await;
+                return Ok(FollowExit::Cancelled(sig));
+            }
+            maybe_item = stream.next() => {
+                match maybe_item {
+                    Some(Ok(entry)) => {
+                        if !write_log_entry(writer, backend, &sel, session_id.as_str(), &entry, req.json)? {
+                            drop(stream);
+                            tokio::task::yield_now().await;
+                            return Ok(FollowExit::BrokenPipe);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let _ = writer.flush();
+                        drop(stream);
+                        return Err(Error::Core(err));
+                    }
+                    None => {
+                        let _ = writer.flush();
+                        return Ok(FollowExit::CleanEof);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_log_entry<W: Write>(
+    writer: &mut W,
+    backend: &str,
+    selection_identity: &str,
+    session_id: &str,
+    entry: &LogEntry,
+    json: bool,
+) -> Result<bool> {
+    let line = if json {
+        serialize_json(&LogRecordDto::log(
+            backend,
+            selection_identity,
+            session_id,
+            entry,
+        ))?
+    } else {
+        entry.raw.clone()
+    };
+    match writeln!(writer, "{line}").and_then(|()| writer.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(Error::Io(err)),
+    }
+}
+
+async fn execute_list_configs(vpn: &VpnService, json: bool) -> Result<String> {
+    let configs = vpn.list_configs().await?;
+    if json {
+        let dto = ConfigsListDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            configs: configs.iter().map(ConfigProfileDto::from).collect(),
+        };
+        serialize_json(&dto)
+    } else if configs.is_empty() {
+        Ok("No configuration profiles found.".to_string())
+    } else {
+        let mut lines = Vec::with_capacity(configs.len());
+        for cfg in &configs {
+            let last_used = cfg.last_used.as_deref().unwrap_or("(never)");
+            lines.push(format!(
+                "{}  [last used: {last_used}]  ({})",
+                cfg.name, cfg.id
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+async fn execute_list_sessions(vpn: &VpnService, json: bool) -> Result<String> {
+    let sessions = vpn.list_sessions().await?;
+    let connected_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Connected)
+        .count();
+    let paused_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Paused)
+        .count();
+    if json {
+        let dto = SessionsListDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            connected_count,
+            paused_count,
+            sessions: sessions.iter().map(SessionDto::from).collect(),
+        };
+        serialize_json(&dto)
+    } else if sessions.is_empty() {
+        Ok("No active sessions.".to_string())
+    } else {
+        let mut lines = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            let dev = session.device.as_deref().unwrap_or("-");
+            let endpoint = session.connected_to.as_deref().unwrap_or("-");
+            lines.push(format!(
+                "{} [{}] ({dev}) {endpoint} :: {}",
+                session.config_name,
+                session.status_kind.label(),
+                session.status
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+async fn execute_stats(
+    vpn: &VpnService,
+    target: Option<&str>,
+    id: Option<&str>,
+    selection: Option<&str>,
+    json: bool,
+) -> Result<String> {
+    let (stats, errors) = if target.is_some() || id.is_some() {
+        let resolved: ResolvedTarget<SessionId> =
+            resolve_action_target(vpn, target, id, selection)?;
+        let (session_id, value) = vpn.session_stats_for(resolved.as_target()).await?;
+        let mut stats = BTreeMap::new();
+        stats.insert(session_id.to_string(), SessionStatsDto::from(&value));
+        (stats, BTreeMap::new())
+    } else {
+        if let Some(raw_selection) = selection {
+            if raw_selection.trim().is_empty() {
+                return Err(Error::InvalidInput(
+                    "selection identity must not be empty".to_string(),
+                ));
+            }
+            vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+        }
+        let report = vpn.all_session_stats().await?;
+        let mut stats = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        for (session_id, result) in report {
+            match result {
+                Ok(value) => {
+                    stats.insert(session_id.to_string(), SessionStatsDto::from(&value));
+                }
+                Err(err) => {
+                    errors.insert(session_id.to_string(), err.to_string());
+                }
+            }
+        }
+        (stats, errors)
+    };
+
+    if json {
+        let dto = StatsReportDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            stats,
+            errors,
+        };
+        serialize_json(&dto)
+    } else if stats.is_empty() && errors.is_empty() {
+        Ok("No active sessions.".to_string())
+    } else {
+        let mut lines = Vec::new();
+        for (session_id, entry) in &stats {
+            lines.push(format!(
+                "{session_id}: in={}B out={}B tun_in={}B tun_out={}B reconnects={}",
+                entry.bytes_in,
+                entry.bytes_out,
+                entry.tun_bytes_in,
+                entry.tun_bytes_out,
+                entry.n_reconnect
+            ));
+        }
+        for (session_id, err) in &errors {
+            lines.push(format!("{session_id}: error: {err}"));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
 async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) -> Result<String> {
     match command {
+        ConfigCommands::List { json } => execute_list_configs(vpn, json).await,
         ConfigCommands::Import {
             file,
             name,
@@ -718,16 +1056,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_operations_fail_before_listing_or_dispatch() {
         let mut backend = NonLinuxBackend::sample();
-        backend.capabilities = BackendCapabilities {
-            pause_resume: false,
-            restart: false,
-            session_stats: false,
-            multi_session: false,
-            live_logs: false,
-            import_config: false,
-            remove_config: false,
-            manage_config: false,
-        };
+        backend.capabilities = BackendCapabilities::none();
         let backend = Arc::new(backend);
         let vpn = VpnService::new(backend.clone());
         let commands = vec![
@@ -1101,16 +1430,7 @@ mod tests {
     #[tokio::test]
     async fn stale_selection_fails_before_capability_checks_and_dispatch() {
         let mut backend = NonLinuxBackend::sample();
-        backend.capabilities = BackendCapabilities {
-            pause_resume: false,
-            restart: false,
-            session_stats: false,
-            multi_session: false,
-            live_logs: false,
-            import_config: false,
-            remove_config: false,
-            manage_config: false,
-        };
+        backend.capabilities = BackendCapabilities::none();
         let backend = Arc::new(backend);
         let vpn = VpnService::new(backend.clone());
 
@@ -1125,6 +1445,26 @@ mod tests {
                 target: None,
                 id: Some("ses:1".to_string()),
                 selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Stats {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Stats {
+                target: None,
+                id: None,
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Logs {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                follow: false,
+                lines: Some(10),
                 json: true,
             },
             Commands::Config {
@@ -1164,9 +1504,392 @@ mod tests {
             assert!(matches!(err, Error::Core(CoreError::StaleSelection { .. })));
             assert_eq!(err.code(), "stale_selection");
         }
-        assert_eq!(
-            *backend.calls.lock().expect("calls lock"),
-            Vec::<String>::new()
-        );
+        assert!(backend.calls.lock().expect("calls lock").is_empty());
+    }
+
+    struct DropTrackingStream {
+        items: std::collections::VecDeque<CoreResult<LogEntry>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        pend_after_items: bool,
+    }
+
+    impl futures::Stream for DropTrackingStream {
+        type Item = CoreResult<LogEntry>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if let Some(item) = self.items.pop_front() {
+                std::task::Poll::Ready(Some(item))
+            } else if self.pend_after_items {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(None)
+            }
+        }
+    }
+
+    impl Drop for DropTrackingStream {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct LogFakeBackend {
+        base: NonLinuxBackend,
+        history: Vec<LogEntry>,
+        stream_items: Mutex<Vec<CoreResult<LogEntry>>>,
+        stream_error_on_start: Option<String>,
+        pend_after_items: bool,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LogFakeBackend {
+        fn new(caps: BackendCapabilities) -> Self {
+            let mut base = NonLinuxBackend::sample();
+            base.capabilities = caps;
+            Self {
+                base,
+                history: vec![LogEntry {
+                    raw: "hist line".to_string(),
+                    level: operettui_core::domain::LogLevel::Info,
+                }],
+                stream_items: Mutex::new(Vec::new()),
+                stream_error_on_start: None,
+                pend_after_items: false,
+                dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VpnBackend for LogFakeBackend {
+        fn backend_name(&self) -> &'static str {
+            self.base.backend_name()
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            self.base.capabilities
+        }
+        async fn version(&self) -> CoreResult<String> {
+            self.base.version().await
+        }
+        async fn list_configs(&self) -> CoreResult<Vec<ConfigProfile>> {
+            self.base.list_configs().await
+        }
+        async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
+            self.base.list_sessions().await
+        }
+        async fn session_stats(&self, id: &SessionId) -> CoreResult<SessionStats> {
+            self.base.session_stats(id).await
+        }
+        async fn start_session(&self, id: &ConfigId) -> CoreResult<ActionOutcome> {
+            self.base.start_session(id).await
+        }
+        async fn manage_session(
+            &self,
+            id: &SessionId,
+            action: SessionAction,
+        ) -> CoreResult<ActionOutcome> {
+            self.base.manage_session(id, action).await
+        }
+        async fn stream_logs(&self, id: &SessionId, _level: u8) -> CoreResult<LogStream> {
+            self.base
+                .calls
+                .lock()
+                .expect("lock")
+                .push(format!("stream:{}", id.as_str()));
+            if let Some(msg) = &self.stream_error_on_start {
+                return Err(CoreError::BackendFailure {
+                    message: msg.clone(),
+                });
+            }
+            let items = self.stream_items.lock().expect("lock").drain(..).collect();
+            Ok(Box::pin(DropTrackingStream {
+                items,
+                dropped: self.dropped.clone(),
+                pend_after_items: self.pend_after_items,
+            }))
+        }
+        async fn log_history(&self, id: &SessionId, lines: usize) -> CoreResult<Vec<LogEntry>> {
+            self.base
+                .calls
+                .lock()
+                .expect("lock")
+                .push(format!("history:{}:{lines}", id.as_str()));
+            Ok(self.history.iter().take(lines).cloned().collect())
+        }
+        async fn import_config(&self, req: &ImportConfigRequest) -> CoreResult<ImportedConfig> {
+            self.base.import_config(req).await
+        }
+        async fn remove_config(&self, id: &ConfigId) -> CoreResult<ActionOutcome> {
+            self.base.remove_config(id).await
+        }
+        async fn rename_config(&self, id: &ConfigId, name: &str) -> CoreResult<ActionOutcome> {
+            self.base.rename_config(id, name).await
+        }
+    }
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_commands_emit_stable_finite_json_and_handle_partial_stats() {
+        let mut backend = NonLinuxBackend::sample();
+        backend.sessions.push(Session {
+            id: SessionId::new("session:paused"),
+            config_name: "PausedVPN".to_string(),
+            created: None,
+            pid: None,
+            owner: None,
+            device: Some("tun1".to_string()),
+            connected_to: None,
+            status: "Paused".to_string(),
+            status_kind: SessionStatusKind::Paused,
+        });
+        backend.fail_stats = true;
+        let vpn = VpnService::new(Arc::new(backend));
+
+        let configs_out = execute_subcommand(&vpn, Commands::Configs { json: true })
+            .await
+            .expect("configs json");
+        let list_out = execute_subcommand(
+            &vpn,
+            Commands::Config {
+                command: ConfigCommands::List { json: true },
+            },
+        )
+        .await
+        .expect("config list json");
+        assert_eq!(configs_out, list_out);
+        let configs_json: ConfigsListDto = serde_json::from_str(&configs_out).expect("parse dto");
+        assert_eq!(configs_json.configs.len(), 2);
+
+        let sessions_out = execute_subcommand(&vpn, Commands::Sessions { json: true })
+            .await
+            .expect("sessions json");
+        let sessions_json: SessionsListDto =
+            serde_json::from_str(&sessions_out).expect("parse sessions");
+        assert_eq!(sessions_json.connected_count, 1);
+        assert_eq!(sessions_json.paused_count, 1);
+
+        let stats_out = execute_subcommand(
+            &vpn,
+            Commands::Stats {
+                target: None,
+                id: None,
+                selection: None,
+                json: true,
+            },
+        )
+        .await
+        .expect("stats partial json");
+        let stats_json: StatsReportDto = serde_json::from_str(&stats_out).expect("parse stats");
+        assert!(stats_json.stats.is_empty());
+        assert_eq!(stats_json.errors.len(), 2);
+
+        let mut no_stats = NonLinuxBackend::sample();
+        no_stats.capabilities.session_stats = false;
+        let err = execute_subcommand(
+            &VpnService::new(Arc::new(no_stats)),
+            Commands::Stats {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                json: true,
+            },
+        )
+        .await
+        .expect_err("stats disabled");
+        assert_eq!(err.code(), "unsupported_operation");
+    }
+
+    #[tokio::test]
+    async fn logs_history_and_follow_contracts() {
+        // Finite history rejected when log_history is false.
+        let no_history = Arc::new(LogFakeBackend::new(BackendCapabilities {
+            log_history: false,
+            ..BackendCapabilities::permissive()
+        }));
+        let err = execute_subcommand(
+            &VpnService::new(no_history.clone()),
+            Commands::Logs {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                follow: false,
+                lines: Some(5),
+                json: true,
+            },
+        )
+        .await
+        .expect_err("history unsupported");
+        assert_eq!(err.code(), "unsupported_operation");
+
+        // Finite history + follow with --lines when supported.
+        let with_history = Arc::new(LogFakeBackend::new(BackendCapabilities::permissive()));
+        let hist_out = execute_subcommand(
+            &VpnService::new(with_history.clone()),
+            Commands::Logs {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                follow: false,
+                lines: Some(1),
+                json: true,
+            },
+        )
+        .await
+        .expect("history json");
+        let hist_dto: LogHistoryDto = serde_json::from_str(&hist_out).expect("history dto");
+        assert_eq!(hist_dto.entries.len(), 1);
+        assert_eq!(hist_dto.entries[0].record_type, "log");
+
+        // Follow clean EOF with NDJSON + history prefix.
+        with_history
+            .stream_items
+            .lock()
+            .expect("lock")
+            .push(Ok(LogEntry {
+                raw: "live line".to_string(),
+                level: operettui_core::domain::LogLevel::Status,
+            }));
+        let mut buf = Vec::new();
+        let exit = execute_logs_follow(
+            &VpnService::new(with_history.clone()),
+            LogsFollowRequest {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                lines: Some(1),
+                log_level: 4,
+                json: true,
+            },
+            &mut buf,
+            std::future::pending(),
+        )
+        .await
+        .expect("follow eof");
+        assert_eq!(exit, FollowExit::CleanEof);
+        let text = String::from_utf8(buf).expect("utf8");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("ndjson"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["message"], "hist line");
+        assert_eq!(lines[1]["message"], "live line");
+        assert_eq!(lines[1]["level"], "status");
+
+        // Startup failure produces empty stdout.
+        let mut fail_start = LogFakeBackend::new(BackendCapabilities::permissive());
+        fail_start.stream_error_on_start = Some("boom".to_string());
+        let mut buf = Vec::new();
+        let err = execute_logs_follow(
+            &VpnService::new(Arc::new(fail_start)),
+            LogsFollowRequest {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                lines: None,
+                log_level: 4,
+                json: true,
+            },
+            &mut buf,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("startup fail");
+        assert_eq!(err.code(), "backend_failure");
+        assert!(buf.is_empty());
+
+        // Mid-stream failure preserves emitted records and returns Err.
+        let fail_mid = Arc::new(LogFakeBackend::new(BackendCapabilities::permissive()));
+        {
+            let mut items = fail_mid.stream_items.lock().expect("lock");
+            items.push(Ok(LogEntry {
+                raw: "before err".to_string(),
+                level: operettui_core::domain::LogLevel::Info,
+            }));
+            items.push(Err(CoreError::BackendFailure {
+                message: "mid boom".to_string(),
+            }));
+        }
+        let mut buf = Vec::new();
+        let err = execute_logs_follow(
+            &VpnService::new(fail_mid),
+            LogsFollowRequest {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                lines: None,
+                log_level: 4,
+                json: true,
+            },
+            &mut buf,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("mid fail");
+        assert!(err.to_string().contains("mid boom"));
+        assert_eq!(String::from_utf8(buf).expect("utf8").lines().count(), 1);
+
+        // Cancellation drops the underlying stream and returns the signal.
+        for sig in [CancelSignal::SigInt, CancelSignal::SigTerm] {
+            let mut pend = LogFakeBackend::new(BackendCapabilities::permissive());
+            pend.pend_after_items = true;
+            let dropped = pend.dropped.clone();
+            let mut buf = Vec::new();
+            let exit = execute_logs_follow(
+                &VpnService::new(Arc::new(pend)),
+                LogsFollowRequest {
+                    target: Some("tun0".to_string()),
+                    id: None,
+                    selection: None,
+                    lines: None,
+                    log_level: 4,
+                    json: false,
+                },
+                &mut buf,
+                async move { sig },
+            )
+            .await
+            .expect("cancel ok");
+            assert_eq!(exit, FollowExit::Cancelled(sig));
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Broken pipe stops cleanly and drops the underlying stream.
+        let bp = Arc::new(LogFakeBackend::new(BackendCapabilities::permissive()));
+        let dropped = bp.dropped.clone();
+        bp.stream_items.lock().expect("lock").push(Ok(LogEntry {
+            raw: "ignored".to_string(),
+            level: operettui_core::domain::LogLevel::Plain,
+        }));
+        let exit = execute_logs_follow(
+            &VpnService::new(bp),
+            LogsFollowRequest {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                lines: None,
+                log_level: 4,
+                json: false,
+            },
+            &mut BrokenPipeWriter,
+            std::future::pending(),
+        )
+        .await
+        .expect("broken pipe ok");
+        assert_eq!(exit, FollowExit::BrokenPipe);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

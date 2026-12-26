@@ -18,8 +18,8 @@ use serde_json::value::RawValue;
 use operettui_core::service::StatusSnapshot as VpnStatus;
 
 use operettui_core::domain::{
-    BackendCapabilities, BackendProbe, ConfigAcl, ConfigProfile, Session, SessionStats,
-    SessionStatusKind,
+    BackendCapabilities, BackendProbe, ConfigAcl, ConfigProfile, LogEntry, LogLevel, Session,
+    SessionStats, SessionStatusKind,
 };
 
 /// ACL metadata as exposed in `status --json`.
@@ -218,7 +218,13 @@ pub struct BackendCapabilitiesDto {
     pub session_stats: bool,
     pub multi_session: bool,
     pub live_logs: bool,
+    #[serde(default)]
+    pub log_history: bool,
     pub import_config: bool,
+    #[serde(default)]
+    pub import_tags: bool,
+    #[serde(default)]
+    pub import_ephemeral: bool,
     pub remove_config: bool,
     pub manage_config: bool,
 }
@@ -231,7 +237,10 @@ impl From<BackendCapabilities> for BackendCapabilitiesDto {
             session_stats: c.session_stats,
             multi_session: c.multi_session,
             live_logs: c.live_logs,
+            log_history: c.log_history,
             import_config: c.import_config,
+            import_tags: c.import_tags,
+            import_ephemeral: c.import_ephemeral,
             remove_config: c.remove_config,
             manage_config: c.manage_config,
         }
@@ -396,4 +405,97 @@ pub struct BackendUseOutcome {
     pub executable: String,
     pub resolved_executable: String,
     pub selection_identity: String,
+}
+
+/// Finite configuration profile listing emitted by `operettui configs --json` and `config list --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigsListDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub configs: Vec<ConfigProfileDto>,
+}
+
+/// Finite session listing emitted by `operettui sessions --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsListDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub connected_count: usize,
+    pub paused_count: usize,
+    pub sessions: Vec<SessionDto>,
+}
+
+/// Finite session statistics report emitted by `operettui stats --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsReportDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub stats: BTreeMap<String, SessionStatsDto>,
+    pub errors: BTreeMap<String, String>,
+}
+
+/// Machine-readable log severity emitted in `logs` JSON and NDJSON records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevelDto {
+    Error,
+    Warn,
+    Status,
+    Info,
+    Debug,
+    Plain,
+}
+
+impl From<LogLevel> for LogLevelDto {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Status => Self::Status,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+            LogLevel::Plain => Self::Plain,
+        }
+    }
+}
+
+/// Single log record emitted as NDJSON by `operettui logs --follow --json` or in [`LogHistoryDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRecordDto {
+    #[serde(rename = "type")]
+    pub record_type: String,
+    pub backend: String,
+    pub selection_identity: String,
+    pub session: String,
+    pub level: LogLevelDto,
+    pub message: String,
+}
+
+impl LogRecordDto {
+    /// Builds a `"type": "log"` record from a core [`LogEntry`].
+    #[must_use]
+    pub fn log(
+        backend: impl Into<String>,
+        selection_identity: impl Into<String>,
+        session: impl Into<String>,
+        entry: &LogEntry,
+    ) -> Self {
+        Self {
+            record_type: "log".to_string(),
+            backend: backend.into(),
+            selection_identity: selection_identity.into(),
+            session: session.into(),
+            level: entry.level.into(),
+            message: entry.raw.clone(),
+        }
+    }
+}
+
+/// Finite log history response emitted by `operettui logs --json` when supported by a backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogHistoryDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub session: String,
+    pub entries: Vec<LogRecordDto>,
 }

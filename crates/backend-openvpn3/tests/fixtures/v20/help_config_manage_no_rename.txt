@@ -1,0 +1,9 @@
+openvpn3: config-manage - Manage configuration properties
+
+   -h | --help                 - This help screen
+   -o | --path CONFIG-PATH     - Path to the configuration in the configuration manager
+        --config-path CONFIG-PATH
+                               - Alias for --path
+   -c | --config CONFIG-NAME   - Alternative to --path, where configuration profile name is used instead
+   -s | --show                 - Show current configuration options
+        --dco <true|false>     - Set/unset the kernel data channel offload flag

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use operettui_core::domain::{
     ConfigId, ConfigProfile, LogEntry, LogLevel, Session, SessionId, SessionStats,
@@ -6,6 +6,7 @@ use operettui_core::domain::{
 };
 
 use crate::dto::{RawConfigEntry, RawSessionStats};
+use operettui_core::domain::ConfigAcl;
 use operettui_core::error::{Error, Result};
 
 /// Classifies `OpenVPN` 3 status text into a normalized domain status.
@@ -117,6 +118,264 @@ pub fn parse_configs_json(input: &str) -> Result<Vec<ConfigProfile>> {
     Ok(profiles)
 }
 
+fn is_placeholder_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty()
+        || trimmed == "-"
+        || trimmed.eq_ignore_ascii_case("(none)")
+        || trimmed.eq_ignore_ascii_case("(not available)")
+}
+
+fn split_at_space_run(line: &str, min_spaces: usize, from_right: bool) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i - start >= min_spaces {
+                if !from_right {
+                    return Some((line[..start].trim(), line[i..].trim()));
+                }
+                best = Some((start, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best.map(|(start, end)| (line[..start].trim(), line[end..].trim()))
+}
+
+fn looks_like_iso_date_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 11
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b' '
+}
+
+fn split_config_timestamps(prefix: &str) -> (Option<String>, Option<String>) {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    // `asctime()` uses two spaces before single-digit days ("Wed Dec  4 ..."),
+    // so separate columns on 3+ spaces first.
+    if let Some((left, right)) = split_at_space_run(trimmed, 3, false) {
+        return (
+            normalize_optional_timestamp_str((!left.is_empty()).then(|| left.to_string())),
+            normalize_optional_timestamp_str((!right.is_empty()).then(|| right.to_string())),
+        );
+    }
+    // Fallback for narrow two-ISO-timestamp columns.
+    if looks_like_iso_date_prefix(trimmed) {
+        for (idx, _) in trimmed.match_indices("  ") {
+            if idx >= 10 {
+                let right = trimmed[idx..].trim();
+                if looks_like_iso_date_prefix(right) {
+                    let left = trimmed[..idx].trim();
+                    return (
+                        normalize_optional_timestamp_str(
+                            (!left.is_empty()).then(|| left.to_string()),
+                        ),
+                        normalize_optional_timestamp_str(
+                            (!right.is_empty()).then(|| right.to_string()),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    (
+        normalize_optional_timestamp_str(Some(trimmed.to_string())),
+        None,
+    )
+}
+
+fn split_config_name_and_owner(line: &str) -> Result<(String, Option<ConfigAcl>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Parse {
+            context: "configs-list text".to_string(),
+            message: "missing configuration name and owner line".to_string(),
+        });
+    }
+    let (name, owner_opt) = if let Some((left, right)) = split_at_space_run(trimmed, 2, true) {
+        (left, Some(right))
+    } else if let Some((left, right)) = trimmed.rsplit_once(char::is_whitespace) {
+        (left.trim(), Some(right.trim()))
+    } else {
+        (trimmed, None)
+    };
+    let acl = owner_opt
+        .filter(|owner| !is_placeholder_value(owner))
+        .map(|owner| ConfigAcl {
+            owner: owner.to_string(),
+            locked_down: false,
+            public_access: false,
+        });
+    Ok((name.to_string(), acl))
+}
+
+fn parse_config_text_block(block: &[&str]) -> Result<ConfigProfile> {
+    let id_str = block[0].trim();
+
+    if block.len() < 3 {
+        return Err(Error::Parse {
+            context: "configs-list text".to_string(),
+            message: format!("incomplete configuration block for `{id_str}`"),
+        });
+    }
+
+    let ts_line = block[1].trim();
+    let (ts_prefix, count_str) =
+        ts_line
+            .rsplit_once(char::is_whitespace)
+            .ok_or_else(|| Error::Parse {
+                context: "configs-list text".to_string(),
+                message: format!("missing use count on line `{ts_line}`"),
+            })?;
+    let use_count = count_str
+        .trim()
+        .parse::<u64>()
+        .map_err(|err| Error::Parse {
+            context: "configs-list text".to_string(),
+            message: format!("invalid use count `{count_str}`: {err}"),
+        })?;
+    let (imported, last_used) = split_config_timestamps(ts_prefix);
+
+    let (parsed_name, acl) = split_config_name_and_owner(block[2])?;
+    let fallback_name = id_str
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty())
+        .unwrap_or(id_str)
+        .to_string();
+    let name = if parsed_name.is_empty() {
+        fallback_name
+    } else {
+        parsed_name
+    };
+
+    let mut valid = true;
+    let mut tags = Vec::new();
+    let mut in_tags = false;
+    for raw_line in &block[3..] {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_tags = false;
+            continue;
+        }
+        if let Some(_reason) = trimmed.strip_prefix("Invalid:") {
+            valid = false;
+            in_tags = false;
+        } else if let Some(rest) = trimmed.strip_prefix("Tags:") {
+            let value = rest.trim();
+            if is_placeholder_value(value) {
+                tags.clear();
+                in_tags = false;
+            } else {
+                for tag in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    tags.push(tag.to_string());
+                }
+                in_tags = true;
+            }
+        } else if in_tags && raw_line.starts_with(char::is_whitespace) {
+            for tag in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                tags.push(tag.to_string());
+            }
+        } else {
+            in_tags = false;
+        }
+    }
+
+    Ok(ConfigProfile {
+        id: ConfigId::new(id_str),
+        name,
+        imported,
+        imported_tstamp: None,
+        last_used,
+        last_used_tstamp: None,
+        use_count,
+        dco: false,
+        valid,
+        transfer_owner_session: false,
+        tags,
+        acl,
+    })
+}
+
+/// Parses `openvpn3 configs-list` (v18–v20) and `configs-list --verbose` (v21+) text tables.
+pub fn parse_configs_text(input: &str) -> Result<Vec<ConfigProfile>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .to_ascii_lowercase()
+            .contains("no configurations available")
+    {
+        return Ok(Vec::new());
+    }
+
+    let lines: Vec<&str> = input.lines().collect();
+    let first_sep = lines.iter().position(|line| is_separator_line(line.trim()));
+    let body = if let Some(sep_idx) = first_sep {
+        let after = &lines[sep_idx + 1..];
+        if let Some(end_idx) = after.iter().position(|line| is_separator_line(line.trim())) {
+            &after[..end_idx]
+        } else {
+            after
+        }
+    } else if lines
+        .iter()
+        .any(|line| line.trim().starts_with("/net/openvpn/v3/configuration/"))
+    {
+        &lines[..]
+    } else {
+        return Err(Error::Parse {
+            context: "configs-list text".to_string(),
+            message: "unrecognized configs-list output format".to_string(),
+        });
+    };
+
+    let mut profiles = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+
+    for &line in body {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() {
+            if !current.is_empty() {
+                profiles.push(parse_config_text_block(&current)?);
+                current.clear();
+            }
+            continue;
+        }
+        if line_trimmed.starts_with("/net/openvpn/v3/configuration/") && !current.is_empty() {
+            profiles.push(parse_config_text_block(&current)?);
+            current.clear();
+        }
+        current.push(line);
+    }
+
+    if !current.is_empty() {
+        profiles.push(parse_config_text_block(&current)?);
+    }
+
+    profiles.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(profiles)
+}
+
 #[derive(Default)]
 struct RawSessionBlock {
     path: Option<String>,
@@ -126,6 +385,7 @@ struct RawSessionBlock {
     device: Option<String>,
     config_name: Option<String>,
     connected_to: Option<String>,
+    session_name: Option<String>,
     status: Option<String>,
 }
 
@@ -149,7 +409,7 @@ impl RawSessionBlock {
             pid: self.pid,
             owner: self.owner,
             device: self.device,
-            connected_to: self.connected_to,
+            connected_to: self.connected_to.or(self.session_name),
             status,
             status_kind,
         })
@@ -214,10 +474,12 @@ pub fn parse_sessions_list(input: &str) -> Vec<Session> {
             current.pid = pid_str.and_then(|s| s.parse::<u32>().ok());
         } else if let Some(rest) = trimmed.strip_prefix("Owner:") {
             let (owner, device) = split_secondary_field(rest, "Device:");
-            if !owner.is_empty() {
+            if !is_placeholder_value(owner) {
                 current.owner = Some(owner.to_string());
             }
-            if let Some(dev) = device {
+            if let Some(dev) = device
+                && !is_placeholder_value(dev)
+            {
                 current.device = Some(dev.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("Config name:") {
@@ -229,6 +491,11 @@ pub fn parse_sessions_list(input: &str) -> Vec<Session> {
             let val = rest.trim();
             if !val.is_empty() {
                 current.connected_to = Some(val.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Session name:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                current.session_name = Some(val.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("Status:") {
             let val = rest.trim();
@@ -267,6 +534,108 @@ pub fn parse_session_stats_json(input: &str) -> Result<SessionStats> {
         message: err.to_string(),
     })?;
     Ok(SessionStats::from(raw))
+}
+
+/// Parses plain-text `openvpn3 session-stats` dot-leader output into [`SessionStats`].
+pub fn parse_session_stats_text(input: &str) -> Result<SessionStats> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Parse {
+            context: "session-stats text".to_string(),
+            message: "empty output".to_string(),
+        });
+    }
+
+    let mut stats = SessionStats::default();
+    let mut matched = 0_usize;
+
+    for line in input.lines() {
+        let line_trimmed = line.trim();
+        if line_trimmed.is_empty() || line_trimmed.eq_ignore_ascii_case("Connection statistics:") {
+            continue;
+        }
+        let Some(dot_idx) = line_trimmed.find('.') else {
+            continue;
+        };
+        let key = line_trimmed[..dot_idx].trim();
+        let value_str = line_trimmed[dot_idx..].trim_start_matches('.').trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            continue;
+        }
+        let value = value_str.parse::<u64>().map_err(|err| Error::Parse {
+            context: "session-stats text".to_string(),
+            message: format!("invalid counter value `{value_str}` for `{key}`: {err}"),
+        })?;
+        matched += 1;
+        match key {
+            "BYTES_IN" => stats.bytes_in = value,
+            "BYTES_OUT" => stats.bytes_out = value,
+            "PACKETS_IN" => stats.packets_in = value,
+            "PACKETS_OUT" => stats.packets_out = value,
+            "TUN_BYTES_IN" => stats.tun_bytes_in = value,
+            "TUN_BYTES_OUT" => stats.tun_bytes_out = value,
+            "TUN_PACKETS_IN" => stats.tun_packets_in = value,
+            "TUN_PACKETS_OUT" => stats.tun_packets_out = value,
+            "KEEPALIVE_TIMEOUT" => stats.keepalive_timeout = value,
+            "N_RECONNECT" => stats.n_reconnect = value,
+            other => {
+                stats.extra.insert(other.to_string(), value.to_string());
+            }
+        }
+    }
+
+    if matched == 0 {
+        return Err(Error::Parse {
+            context: "session-stats text".to_string(),
+            message: "no statistics counters found".to_string(),
+        });
+    }
+
+    Ok(stats)
+}
+
+/// Extracts long CLI option names from an `openvpn3 <subcommand> --help` screen.
+///
+/// Returns `None` when the output does not look like an `openvpn3` help screen so
+/// minimal fake scripts that ignore `--help` do not poison capability detection.
+#[must_use]
+pub fn parse_help_flags(help_stdout: &str) -> Option<BTreeSet<String>> {
+    let mut flags = BTreeSet::new();
+    let mut saw_help_flag = false;
+
+    for line in help_stdout.lines() {
+        let trimmed = line.trim();
+        // Skip wrapped description lines (`- Explanation ...`) so words like `--path`
+        // inside prose descriptions are never mistaken for supported options.
+        if trimmed.is_empty() || trimmed.starts_with("- ") {
+            continue;
+        }
+        let opt_col = trimmed.split(" - ").next().unwrap_or(trimmed);
+        for token in opt_col.split(|c: char| c.is_whitespace() || c == '|') {
+            if token == "-h" {
+                saw_help_flag = true;
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix("--") {
+                let name_len = rest
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+                    .unwrap_or(rest.len());
+                let name = &rest[..name_len];
+                if !name.is_empty() && name.as_bytes()[0].is_ascii_lowercase() {
+                    if name == "help" {
+                        saw_help_flag = true;
+                    }
+                    flags.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    (saw_help_flag && !flags.is_empty()).then_some(flags)
 }
 
 /// Wraps a raw log line from `openvpn3 log` with a classified [`LogLevel`].

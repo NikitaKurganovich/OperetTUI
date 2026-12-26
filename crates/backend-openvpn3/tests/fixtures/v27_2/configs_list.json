@@ -1,0 +1,19 @@
+{
+  "/net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d": {
+    "acl": {
+      "locked_down": false,
+      "owner": "alice",
+      "public_access": false
+    },
+    "dco": false,
+    "imported": "2026-12-04 14:49:49",
+    "imported_tstamp": 1796384989,
+    "lastused": "2026-12-18 22:19:15",
+    "lastused_tstamp": 1797621555,
+    "name": "ExampleVPN",
+    "tags": ["work", "eu"],
+    "transfer_owner_session": false,
+    "use_count": 12,
+    "valid": true
+  }
+}

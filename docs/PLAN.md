@@ -114,12 +114,18 @@ currently supported through OpenVPN 3 Linux.
 The [CLI-first architecture plan](CLI_FIRST_ARCHITECTURE_PLAN.md) is the current
 source for architecture and rollout order.
 
-1. Implement one active backend in OperetTUI config and a built-in command
-   that updates that file. All clients use the configured backend. Test
-   selection-scoped machine actions with IDs that collide before enabling
-   switching in Omarchy.
-2. Verify additional OpenVPN 3 CLI/service versions with real fixtures. Add
-   finite read commands and define live-log JSON behavior.
+1. **Completed (PR #5):** Implemented one active backend in OperetTUI config
+   and `operettui backend show|use`. All clients use the configured backend.
+   Verified selection-scoped machine actions with colliding IDs through the
+   Omarchy contract tests.
+2. **Completed (Step 2):** Added observed OpenVPN 3 Linux capability detection
+   and sanitized `v20`, `v21`, and `v27.2` fixtures (plus a live read-only
+   smoke test for `OpenVPN3/Linux v27.2` on Linux), confirmed-flag read-only
+   fallbacks with no mutation replay, granular capabilities (`log_history`,
+   `import_tags`, `import_ephemeral`), bounded per-session stats concurrency,
+   finite read commands (`configs`, `config list|ls`, `sessions`, `stats`), and
+   `logs --follow` with explicit NDJSON, `stderr` error envelope, and exit-code
+   (`0`/`1`/`130`/`143`) contracts.
 3. Prove OpenVPN Community lifecycle ownership and concurrent logs/control,
    authentication, profile references, and privilege requirements. Then add a
    production adapter with only its verified operations.

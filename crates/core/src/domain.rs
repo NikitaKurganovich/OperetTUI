@@ -183,6 +183,21 @@ pub enum LogLevel {
     Plain,
 }
 
+impl LogLevel {
+    /// Lowercase machine-readable severity label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Status => "status",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Plain => "plain",
+        }
+    }
+}
+
 /// Parameters for importing a configuration profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfigRequest {
@@ -218,7 +233,13 @@ pub struct BackendCapabilities {
     pub session_stats: bool,
     pub multi_session: bool,
     pub live_logs: bool,
+    /// Retrievable bounded log history, distinct from [`Self::live_logs`].
+    pub log_history: bool,
     pub import_config: bool,
+    /// Optional tag support during profile import.
+    pub import_tags: bool,
+    /// Optional non-persistent (ephemeral) profile import support.
+    pub import_ephemeral: bool,
     pub remove_config: bool,
     pub manage_config: bool,
 }
@@ -243,9 +264,30 @@ impl BackendCapabilities {
             session_stats: true,
             multi_session: true,
             live_logs: true,
+            log_history: true,
             import_config: true,
+            import_tags: true,
+            import_ephemeral: true,
             remove_config: true,
             manage_config: true,
+        }
+    }
+
+    /// No optional capabilities supported.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            pause_resume: false,
+            restart: false,
+            session_stats: false,
+            multi_session: false,
+            live_logs: false,
+            log_history: false,
+            import_config: false,
+            import_tags: false,
+            import_ephemeral: false,
+            remove_config: false,
+            manage_config: false,
         }
     }
 }

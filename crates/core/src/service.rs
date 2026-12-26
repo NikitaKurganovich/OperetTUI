@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use futures::future::join_all;
+use futures::StreamExt as _;
 
 use crate::backend::{LogStream, VpnBackend};
 use crate::domain::{
     ActionOutcome, BackendCapabilities, BackendProbe, ConfigId, ConfigProfile, ImportConfigRequest,
-    ImportedConfig, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
+    ImportedConfig, LogEntry, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
 };
 use crate::error::{Error, Result};
+
+/// Maximum number of concurrent per-session stats requests issued by [`VpnService`].
+pub const MAX_STATS_CONCURRENCY: usize = 4;
 
 /// Selects an item in the backend bound to this service.
 pub enum Target<'a, Id> {
@@ -90,6 +93,14 @@ impl VpnService {
         Inventory { configs, sessions }
     }
 
+    pub async fn list_configs(&self) -> Result<Vec<ConfigProfile>> {
+        self.backend.list_configs().await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<Session>> {
+        self.backend.list_sessions().await
+    }
+
     pub async fn start_session(
         &self,
         target: Target<'_, ConfigId>,
@@ -114,7 +125,14 @@ impl VpnService {
     }
 
     pub async fn import_config(&self, request: &ImportConfigRequest) -> Result<ImportedConfig> {
-        require_capability(self.capabilities().import_config, "config-import")?;
+        let caps = self.capabilities();
+        require_capability(caps.import_config, "config-import")?;
+        if !request.persistent {
+            require_capability(caps.import_ephemeral, "config-import --ephemeral")?;
+        }
+        if request.tags.iter().any(|tag| !tag.trim().is_empty()) {
+            require_capability(caps.import_tags, "config-import --tag")?;
+        }
         self.backend.import_config(request).await
     }
 
@@ -144,9 +162,67 @@ impl VpnService {
         self.backend.session_stats(id).await
     }
 
+    pub async fn session_stats_for(
+        &self,
+        target: Target<'_, SessionId>,
+    ) -> Result<(SessionId, SessionStats)> {
+        require_capability(self.capabilities().session_stats, "session-stats")?;
+        let id = self.session_id(target).await?;
+        let stats = self.backend.session_stats(&id).await?;
+        Ok((id, stats))
+    }
+
+    pub async fn all_session_stats(&self) -> Result<BTreeMap<SessionId, Result<SessionStats>>> {
+        require_capability(self.capabilities().session_stats, "session-stats")?;
+        let sessions = self.backend.list_sessions().await?;
+        Ok(self.fetch_stats_bounded(&sessions).await)
+    }
+
     pub async fn stream_logs(&self, id: &SessionId, level: u8) -> Result<LogStream> {
         require_capability(self.capabilities().live_logs, "logs")?;
         self.backend.stream_logs(id, level).await
+    }
+
+    pub async fn stream_logs_for(
+        &self,
+        target: Target<'_, SessionId>,
+        level: u8,
+    ) -> Result<(SessionId, LogStream)> {
+        require_capability(self.capabilities().live_logs, "logs")?;
+        let id = self.session_id(target).await?;
+        let stream = self.backend.stream_logs(&id, level).await?;
+        Ok((id, stream))
+    }
+
+    pub async fn log_history_for(
+        &self,
+        target: Target<'_, SessionId>,
+        lines: usize,
+    ) -> Result<(SessionId, Vec<LogEntry>)> {
+        if lines == 0 {
+            return Err(Error::InvalidInput(
+                "log line count must be at least 1".to_string(),
+            ));
+        }
+        require_capability(self.capabilities().log_history, "log-history")?;
+        let id = self.session_id(target).await?;
+        let entries = self.backend.log_history(&id, lines).await?;
+        Ok((id, entries))
+    }
+
+    async fn fetch_stats_bounded(
+        &self,
+        sessions: &[Session],
+    ) -> BTreeMap<SessionId, Result<SessionStats>> {
+        let fetched: Vec<(SessionId, Result<SessionStats>)> = futures::stream::iter(sessions)
+            .map(|session| async {
+                let result = self.backend.session_stats(&session.id).await;
+                (session.id.clone(), result)
+            })
+            .buffer_unordered(MAX_STATS_CONCURRENCY)
+            .collect()
+            .await;
+        fetched.into_iter().collect()
     }
 
     async fn config_id(&self, target: Target<'_, ConfigId>) -> Result<ConfigId> {
@@ -179,14 +255,7 @@ impl VpnService {
             &inventory.sessions,
             include_stats && capabilities.session_stats,
         ) {
-            (Ok(sessions), true) => {
-                let fetched = join_all(sessions.iter().map(|session| async {
-                    let result = self.session_stats(&session.id).await;
-                    (session.id.clone(), result)
-                }))
-                .await;
-                Some(fetched.into_iter().collect())
-            }
+            (Ok(sessions), true) => Some(self.fetch_stats_bounded(sessions).await),
             _ => None,
         };
 
@@ -320,4 +389,230 @@ where
         kind,
         target: id_target.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::domain::SessionStatusKind;
+
+    struct ConcurrencyFake {
+        caps: BackendCapabilities,
+        sessions: Vec<Session>,
+        calls: Mutex<Vec<String>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl ConcurrencyFake {
+        fn with_sessions(count: usize, caps: BackendCapabilities) -> Self {
+            let sessions = (0..count)
+                .map(|idx| Session {
+                    id: SessionId::new(format!("ses:{idx}")),
+                    config_name: format!("Profile{idx}"),
+                    created: None,
+                    pid: None,
+                    owner: None,
+                    device: Some(format!("tun{idx}")),
+                    connected_to: None,
+                    status: "Connected".to_string(),
+                    status_kind: SessionStatusKind::Connected,
+                })
+                .collect();
+            Self {
+                caps,
+                sessions,
+                calls: Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VpnBackend for ConcurrencyFake {
+        fn backend_name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            self.caps
+        }
+
+        async fn version(&self) -> Result<String> {
+            Ok("fake 1.0".to_string())
+        }
+
+        async fn list_configs(&self) -> Result<Vec<ConfigProfile>> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push("list_configs".to_string());
+            Ok(Vec::new())
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<Session>> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push("list_sessions".to_string());
+            Ok(self.sessions.clone())
+        }
+
+        async fn session_stats(&self, session_id: &SessionId) -> Result<SessionStats> {
+            struct YieldOnce(bool);
+            impl std::future::Future for YieldOnce {
+                type Output = ();
+                fn poll(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<()> {
+                    if self.0 {
+                        std::task::Poll::Ready(())
+                    } else {
+                        self.0 = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+            YieldOnce(false).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("stats:{}", session_id.as_str()));
+            Ok(SessionStats {
+                bytes_in: 42,
+                ..SessionStats::default()
+            })
+        }
+
+        async fn start_session(&self, _config_id: &ConfigId) -> Result<ActionOutcome> {
+            unreachable!()
+        }
+
+        async fn manage_session(
+            &self,
+            _session_id: &SessionId,
+            _action: SessionAction,
+        ) -> Result<ActionOutcome> {
+            unreachable!()
+        }
+
+        async fn stream_logs(&self, _session_id: &SessionId, _log_level: u8) -> Result<LogStream> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push("stream_logs".to_string());
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push("import_config".to_string());
+            Ok(ImportedConfig {
+                id: ConfigId::new("cfg:1"),
+                name: req.name.clone().unwrap_or_else(|| "cfg".to_string()),
+            })
+        }
+
+        async fn remove_config(&self, _config_id: &ConfigId) -> Result<ActionOutcome> {
+            unreachable!()
+        }
+
+        async fn rename_config(
+            &self,
+            _config_id: &ConfigId,
+            _new_name: &str,
+        ) -> Result<ActionOutcome> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn stats_concurrency_is_bounded() {
+        let fake = Arc::new(ConcurrencyFake::with_sessions(
+            10,
+            BackendCapabilities::permissive(),
+        ));
+        let service = VpnService::new(fake.clone());
+        let results = futures::executor::block_on(service.all_session_stats())
+            .expect("all_session_stats succeeds");
+        assert_eq!(results.len(), 10);
+        let max_seen = fake.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max_seen > 1 && max_seen <= MAX_STATS_CONCURRENCY,
+            "expected 1 < max_in_flight <= {MAX_STATS_CONCURRENCY}, got {max_seen}"
+        );
+    }
+
+    #[test]
+    fn capabilities_are_checked_before_listing_or_dispatch() {
+        let caps = BackendCapabilities {
+            import_config: true,
+            ..BackendCapabilities::none()
+        };
+        let fake = Arc::new(ConcurrencyFake::with_sessions(1, caps));
+        let service = VpnService::new(fake.clone());
+
+        let tagged_req = ImportConfigRequest {
+            file_path: PathBuf::from("a.ovpn"),
+            name: None,
+            persistent: true,
+            tags: vec!["corp".to_string()],
+        };
+        assert!(matches!(
+            futures::executor::block_on(service.import_config(&tagged_req)),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "config-import --tag"
+        ));
+
+        let ephemeral_req = ImportConfigRequest {
+            file_path: PathBuf::from("a.ovpn"),
+            name: None,
+            persistent: false,
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            futures::executor::block_on(service.import_config(&ephemeral_req)),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "config-import --ephemeral"
+        ));
+
+        assert!(matches!(
+            futures::executor::block_on(service.session_stats_for(Target::AliasOrId("Profile0"))),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "session-stats"
+        ));
+        assert!(matches!(
+            futures::executor::block_on(service.all_session_stats()),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "session-stats"
+        ));
+        assert!(matches!(
+            futures::executor::block_on(service.stream_logs_for(Target::AliasOrId("Profile0"), 4)),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "logs"
+        ));
+        assert!(matches!(
+            futures::executor::block_on(service.log_history_for(Target::AliasOrId("Profile0"), 10)),
+            Err(Error::UnsupportedOperation { ref operation }) if operation == "log-history"
+        ));
+        assert!(matches!(
+            futures::executor::block_on(service.log_history_for(Target::AliasOrId("Profile0"), 0)),
+            Err(Error::InvalidInput(_))
+        ));
+
+        assert!(
+            fake.calls.lock().expect("lock").is_empty(),
+            "backend must not be called when capability check fails"
+        );
+    }
 }

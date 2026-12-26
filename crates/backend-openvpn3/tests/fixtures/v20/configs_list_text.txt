@@ -1,0 +1,12 @@
+Configuration path
+Imported                        Last used                 Used
+Name                                                      Owner
+------------------------------------------------------------------------------
+/net/openvpn/v3/configuration/aaaaaaaa11111111bbbbbbbb22222222cccc
+Wed Dec  4 14:49:49 2024        Thu Dec  5 08:15:00 2024  5
+Legacy Office VPN                                         alice
+
+/net/openvpn/v3/configuration/dddddddd33333333eeeeeeee44444444ffff
+Mon Jan  6 09:00:00 2025                                  0
+Unused Profile                                            bob
+------------------------------------------------------------------------------

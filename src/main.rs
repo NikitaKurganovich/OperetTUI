@@ -7,6 +7,7 @@ use operettui::options::{RuntimeOptions, check_legacy_overrides};
 use operettui::registry::BackendRegistry;
 use operettui_cli::cli::{BackendCommands, Cli as SharedCli, Commands};
 use operettui_cli::error::{Error as CliError, Result as CliResult};
+use operettui_cli::headless::{CancelSignal, FollowExit, LogsFollowRequest, execute_logs_follow};
 use operettui_cli::output::{BackendProbeDto, BackendShowDto, BackendUseOutcome, ErrorEnvelope};
 use operettui_cli::update::{UpdateOptions, execute_update};
 #[cfg(feature = "tui")]
@@ -97,6 +98,35 @@ async fn main() -> ExitCode {
                     Ok(pair) => pair,
                     Err(err) => return report_error(&err, json),
                 };
+                if let Commands::Logs {
+                    target,
+                    id,
+                    selection,
+                    follow: true,
+                    lines,
+                    json: logs_json,
+                } = vpn_command
+                {
+                    let cancel = match register_cancel_signal() {
+                        Ok(fut) => fut,
+                        Err(err) => return report_error(&err, logs_json),
+                    };
+                    let mut stdout = std::io::stdout();
+                    let req = LogsFollowRequest {
+                        target,
+                        id,
+                        selection,
+                        lines,
+                        log_level: cli.runtime.log_level,
+                        json: logs_json,
+                    };
+                    return match execute_logs_follow(&vpn, req, &mut stdout, cancel).await {
+                        Ok(FollowExit::CleanEof | FollowExit::BrokenPipe) => ExitCode::SUCCESS,
+                        Ok(FollowExit::Cancelled(CancelSignal::SigInt)) => ExitCode::from(130),
+                        Ok(FollowExit::Cancelled(CancelSignal::SigTerm)) => ExitCode::from(143),
+                        Err(err) => report_error(&err, logs_json),
+                    };
+                }
                 operettui_cli::headless::execute_subcommand(&vpn, vpn_command).await
             }
         };
@@ -242,6 +272,28 @@ fn format_backend_show_text(dto: &BackendShowDto) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn register_cancel_signal() -> CliResult<impl std::future::Future<Output = CancelSignal>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = sigint.recv() => CancelSignal::SigInt,
+                _ = sigterm.recv() => CancelSignal::SigTerm,
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            let _ = tokio::signal::ctrl_c().await;
+            CancelSignal::SigInt
+        })
+    }
 }
 
 fn report_error(err: &CliError, json: bool) -> ExitCode {

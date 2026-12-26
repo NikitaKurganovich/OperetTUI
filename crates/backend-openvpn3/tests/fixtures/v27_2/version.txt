@@ -1,0 +1,3 @@
+OpenVPN3/Linux v27.2 (openvpn3)
+OpenVPN core 3.11.8 linux x86_64 64-bit
+Copyright (C) 2012- OpenVPN Inc. All rights reserved.

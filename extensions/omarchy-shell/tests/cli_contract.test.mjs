@@ -335,6 +335,25 @@ if (process.platform === "win32") {
       const staleC = runCli(cliOnlyBin, Model.buildConnectArgs(SHARED_CONFIG_ID, "stale-sel").args, sb.env);
       assert.equal(staleD.status, staleC.status);
       assert.deepEqual(JSON.parse(staleD.stderr), JSON.parse(staleC.stderr));
+
+      for (const readArgs of [
+        ["configs", "--json"],
+        ["config", "list", "--json"],
+        ["sessions", "--json"],
+        ["stats", "--json"],
+      ]) {
+        const outD = runCli(defaultBin, readArgs, sb.env);
+        const outC = runCli(cliOnlyBin, readArgs, sb.env);
+        assert.equal(outD.status, 0, outD.stderr);
+        assert.equal(outC.status, 0, outC.stderr);
+        assert.deepEqual(JSON.parse(outD.stdout), JSON.parse(outC.stdout));
+      }
+
+      const logsD = runCli(defaultBin, ["logs", SHARED_SESSION_ID, "--json"], sb.env);
+      const logsC = runCli(cliOnlyBin, ["logs", SHARED_SESSION_ID, "--json"], sb.env);
+      assert.equal(logsD.status, logsC.status);
+      assert.notEqual(logsD.status, 0);
+      assert.deepEqual(JSON.parse(logsD.stderr), JSON.parse(logsC.stderr));
     } finally {
       sb.cleanup();
     }

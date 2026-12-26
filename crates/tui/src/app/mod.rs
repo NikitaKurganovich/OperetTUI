@@ -950,6 +950,26 @@ impl App {
             }
             KeyCode::Enter => match modal.validate_and_build(self.import_paths.as_ref()) {
                 Ok(request) => {
+                    if !self.capabilities.import_ephemeral && !request.persistent {
+                        modal.validation_error = Some(
+                            "operation `config-import --ephemeral` is not supported by this backend"
+                                .to_string(),
+                        );
+                        modal.completion_hint = None;
+                        self.import_modal = Some(modal.clone());
+                        return Vec::new();
+                    }
+                    if !self.capabilities.import_tags
+                        && request.tags.iter().any(|tag| !tag.trim().is_empty())
+                    {
+                        modal.validation_error = Some(
+                            "operation `config-import --tag` is not supported by this backend"
+                                .to_string(),
+                        );
+                        modal.completion_hint = None;
+                        self.import_modal = Some(modal.clone());
+                        return Vec::new();
+                    }
                     let label = request
                         .name
                         .clone()
@@ -2226,5 +2246,58 @@ mod tests {
             Vec::<BackendCommand>::new()
         );
         assert!(app2.should_quit());
+    }
+
+    #[test]
+    fn import_modal_rejects_unsupported_tags_and_ephemeral() {
+        #[derive(Debug)]
+        struct AllowAllImportPaths;
+        impl ImportPathPort for AllowAllImportPaths {
+            fn home_dir(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn resolve_path(&self, path: &Path) -> std::path::PathBuf {
+                path.to_path_buf()
+            }
+            fn validate_import_file(&self, _path: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn complete_path(&self, _input: &str) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn path_is_dir(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        let mut app = App::with_import_paths(Arc::new(AllowAllImportPaths));
+        app.set_capabilities(BackendCapabilities {
+            import_tags: false,
+            import_ephemeral: false,
+            ..BackendCapabilities::permissive()
+        });
+        let mut modal = ImportModal::new();
+        modal.file_path = "/tmp/office.ovpn".to_string();
+        modal.persistent = false;
+        app.set_import_modal(Some(modal));
+        let cmds = app.handle_key(press(KeyCode::Enter));
+        assert!(cmds.is_empty());
+        assert!(
+            app.import_modal()
+                .and_then(|m| m.validation_error.as_deref())
+                .is_some_and(|e| e.contains("--ephemeral"))
+        );
+
+        let mut modal2 = ImportModal::new();
+        modal2.file_path = "/tmp/office.ovpn".to_string();
+        modal2.tags = "corp".to_string();
+        app.set_import_modal(Some(modal2));
+        let cmds = app.handle_key(press(KeyCode::Enter));
+        assert!(cmds.is_empty());
+        assert!(
+            app.import_modal()
+                .and_then(|m| m.validation_error.as_deref())
+                .is_some_and(|e| e.contains("--tag"))
+        );
     }
 }

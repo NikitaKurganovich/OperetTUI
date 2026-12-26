@@ -9,6 +9,7 @@ description = "CLI argument parsing, headless commands, and update logic for Ope
 
 [dependencies]
 clap.workspace = true
+futures.workspace = true
 operettui-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true

@@ -36,6 +36,68 @@ pub enum Commands {
         #[arg(long = "no-stats")]
         no_stats: bool,
     },
+    /// List available configuration profiles.
+    Configs {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active VPN sessions.
+    Sessions {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show statistics for one session or all active sessions.
+    Stats {
+        /// Session ID, configuration name, or interface (e.g. `tun0`).
+        #[arg(conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven lookup.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(
+            long = "selection",
+            value_name = "SELECTION_IDENTITY",
+            conflicts_with = "target"
+        )]
+        selection: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream live logs (`--follow`) or fetch finite history (`--lines`) for a session.
+    Logs {
+        /// Session ID, configuration name, or interface (e.g. `tun0`).
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        target: Option<String>,
+        /// Opaque session ID for exact machine-driven lookup.
+        #[arg(
+            long = "id",
+            value_name = "ID",
+            requires = "selection",
+            conflicts_with = "target"
+        )]
+        id: Option<String>,
+        /// Expected active backend selection identity.
+        #[arg(long = "selection", value_name = "SELECTION_IDENTITY", requires = "id")]
+        selection: Option<String>,
+        /// Follow live log output until interrupted or the stream ends.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Number of historical log lines to retrieve (requires backend history support).
+        #[arg(short = 'n', long, value_name = "N", value_parser = parse_positive_lines)]
+        lines: Option<usize>,
+        /// Output machine-readable JSON (NDJSON when used with `--follow`).
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a VPN session from a configuration name or ID.
     Connect {
         /// Configuration profile name or ID.
@@ -218,6 +280,13 @@ impl BackendCommands {
 /// Subcommands under `operettui config`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ConfigCommands {
+    /// List available configuration profiles.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Import an `.ovpn` configuration profile.
     Import {
         /// Path to the `.ovpn` or `.conf` configuration file.
@@ -295,9 +364,10 @@ impl ConfigCommands {
     #[must_use]
     pub const fn wants_json(&self) -> bool {
         match self {
-            Self::Import { json, .. } | Self::Remove { json, .. } | Self::Rename { json, .. } => {
-                *json
-            }
+            Self::List { json }
+            | Self::Import { json, .. }
+            | Self::Remove { json, .. }
+            | Self::Rename { json, .. } => *json,
         }
     }
 }
@@ -308,6 +378,10 @@ impl Commands {
     pub const fn wants_json(&self) -> bool {
         match self {
             Self::Status { json, .. }
+            | Self::Configs { json }
+            | Self::Sessions { json }
+            | Self::Stats { json, .. }
+            | Self::Logs { json, .. }
             | Self::Connect { json, .. }
             | Self::Disconnect { json, .. }
             | Self::Pause { json, .. }
@@ -336,6 +410,16 @@ fn parse_refresh_ms(raw: &str) -> std::result::Result<u64, String> {
         return Err(format!(
             "refresh interval must be at least {MIN_REFRESH_MS} ms (got {value})"
         ));
+    }
+    Ok(value)
+}
+
+fn parse_positive_lines(raw: &str) -> std::result::Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|err| format!("invalid positive integer `{raw}`: {err}"))?;
+    if value == 0 {
+        return Err("line count must be at least 1".to_string());
     }
     Ok(value)
 }
@@ -684,5 +768,132 @@ mod tests {
             })
         );
         assert!(use_cmd.command.as_ref().is_some_and(Commands::wants_json));
+    }
+
+    #[test]
+    fn parses_read_and_logs_subcommands_and_rejects_invalid_args() {
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "configs", "--json"])
+                .expect("configs")
+                .command,
+            Some(Commands::Configs { json: true })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "config", "list", "--json"])
+                .expect("config list")
+                .command,
+            Some(Commands::Config {
+                command: ConfigCommands::List { json: true }
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "config", "ls"])
+                .expect("config ls alias")
+                .command,
+            Some(Commands::Config {
+                command: ConfigCommands::List { json: false }
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "sessions", "--json"])
+                .expect("sessions")
+                .command,
+            Some(Commands::Sessions { json: true })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "stats", "--json"])
+                .expect("stats all")
+                .command,
+            Some(Commands::Stats {
+                target: None,
+                id: None,
+                selection: None,
+                json: true
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "stats", "tun0"])
+                .expect("stats target")
+                .command,
+            Some(Commands::Stats {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                json: false
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "stats", "--selection", "sel:1", "--json"])
+                .expect("stats selection")
+                .command,
+            Some(Commands::Stats {
+                target: None,
+                id: None,
+                selection: Some("sel:1".to_string()),
+                json: true
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "operettui",
+                "stats",
+                "--selection",
+                "sel:1",
+                "--id",
+                "ses:1",
+                "--json"
+            ])
+            .expect("stats machine")
+            .command,
+            Some(Commands::Stats {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("sel:1".to_string()),
+                json: true
+            })
+        );
+        assert!(Cli::try_parse_from(["operettui", "stats", "--id", "ses:1"]).is_err());
+        assert!(
+            Cli::try_parse_from(["operettui", "stats", "tun0", "--selection", "sel:1"]).is_err()
+        );
+
+        assert_eq!(
+            Cli::try_parse_from(["operettui", "logs", "tun0", "-f", "-n", "25", "--json"])
+                .expect("logs follow")
+                .command,
+            Some(Commands::Logs {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                follow: true,
+                lines: Some(25),
+                json: true
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "operettui",
+                "logs",
+                "--selection",
+                "sel:1",
+                "--id",
+                "ses:1",
+                "--follow",
+                "--json"
+            ])
+            .expect("logs machine")
+            .command,
+            Some(Commands::Logs {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("sel:1".to_string()),
+                follow: true,
+                lines: None,
+                json: true
+            })
+        );
+        assert!(Cli::try_parse_from(["operettui", "logs", "tun0", "--lines", "0"]).is_err());
+        assert!(Cli::try_parse_from(["operettui", "logs", "--id", "ses:1"]).is_err());
+        assert!(Cli::try_parse_from(["operettui", "logs", "--selection", "sel:1"]).is_err());
     }
 }

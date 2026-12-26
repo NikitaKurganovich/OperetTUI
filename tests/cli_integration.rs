@@ -1641,7 +1641,10 @@ impl BackendFactory for FakeAlphaFactory {
                 session_stats: true,
                 multi_session: true,
                 live_logs: false,
+                log_history: false,
                 import_config: true,
+                import_tags: true,
+                import_ephemeral: true,
                 remove_config: true,
                 manage_config: true,
             },
@@ -1695,16 +1698,7 @@ impl BackendFactory for FakeBetaFactory {
             )),
             unavailable: false,
             calls: Arc::clone(&self.calls),
-            caps: BackendCapabilities {
-                pause_resume: false,
-                restart: false,
-                session_stats: false,
-                multi_session: false,
-                live_logs: false,
-                import_config: false,
-                remove_config: false,
-                manage_config: false,
-            },
+            caps: BackendCapabilities::none(),
         }))
     }
 }
@@ -1957,6 +1951,464 @@ esac
     assert!(
         !log_b.exists(),
         "target_b must not be invoked on stale action"
+    );
+}
+
+#[test]
+fn read_commands_and_logs_follow_end_to_end() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = TempDir::new("reads_and_logs");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    let inv_log = dir.path().join("inv.log");
+    fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&xdg_dir).expect("xdg");
+
+    let script = write_executable_script(
+        dir.path(),
+        "fake_ovpn3",
+        &format!(
+            r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{inv}"
+cmd="${{1:-}}"
+case "$cmd" in
+  version)
+    printf 'OpenVPN3/Linux v27.2 (openvpn3)\nOpenVPN core 3.11.8 linux x86_64 64-bit\n'
+    ;;
+  configs-list)
+    cat <<'EOF'
+{{
+  "/net/openvpn/v3/configuration/cfg1": {{
+    "name": "OfficeVPN",
+    "use_count": 2,
+    "valid": true,
+    "dco": false
+  }}
+}}
+EOF
+    ;;
+  sessions-list)
+    cat <<'EOF'
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/ses1
+     Created: 2026-12-18 22:19:15                       PID: 4242
+       Owner: alice                                  Device: tun0
+ Config name: OfficeVPN
+Connected to: udp:198.51.100.10:1194
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+EOF
+    ;;
+  session-stats)
+    cat <<'EOF'
+{{
+  "BYTES_IN": 1000,
+  "BYTES_OUT": 500,
+  "TUN_BYTES_IN": 900,
+  "TUN_BYTES_OUT": 450,
+  "N_RECONNECT": 1
+}}
+EOF
+    ;;
+  log)
+    target="${{3:-}}"
+    case "$target" in
+      clean)
+        printf '2026-12-18 [STATUS] Connected\n'
+        printf '2026-12-18 [INFO] Done\n'
+        exit 0
+        ;;
+      fail)
+        printf '2026-12-18 [WARN] Dropping\n'
+        exit 7
+        ;;
+      sigint)
+        printf '%s\n' "$$"
+        exec sleep 60
+        ;;
+      *)
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            inv = inv_log.display()
+        ),
+    );
+    let configured = configure_fake_openvpn3(&home_dir, &xdg_dir, &script);
+    let sel = configured.selection_identity;
+
+    // configs / config list / config ls parity
+    let configs_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["configs", "--json"])
+        .output()
+        .expect("configs");
+    assert!(configs_out.status.success());
+    let list_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("config list");
+    assert!(list_out.status.success());
+    let ls_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["config", "ls", "--json"])
+        .output()
+        .expect("config ls");
+    assert!(ls_out.status.success());
+    assert_eq!(configs_out.stdout, list_out.stdout);
+    assert_eq!(configs_out.stdout, ls_out.stdout);
+    let configs_json: serde_json::Value =
+        serde_json::from_slice(&configs_out.stdout).expect("configs json");
+    assert_eq!(configs_json["selection_identity"], sel);
+    assert_eq!(configs_json["configs"][0]["name"], "OfficeVPN");
+
+    // sessions
+    let sessions_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["sessions", "--json"])
+        .output()
+        .expect("sessions");
+    assert!(sessions_out.status.success());
+    let sessions_json: serde_json::Value =
+        serde_json::from_slice(&sessions_out.stdout).expect("sessions json");
+    assert_eq!(sessions_json["selection_identity"], sel);
+    assert_eq!(sessions_json["connected_count"], 1);
+    assert_eq!(sessions_json["paused_count"], 0);
+    assert_eq!(
+        sessions_json["sessions"][0]["path"],
+        "/net/openvpn/v3/sessions/ses1"
+    );
+
+    // stats (all, positional, machine, stale)
+    let stats_all = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["stats", "--json"])
+        .output()
+        .expect("stats all");
+    assert!(stats_all.status.success());
+    let stats_target = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["stats", "tun0", "--json"])
+        .output()
+        .expect("stats target");
+    assert!(stats_target.status.success());
+    let stats_machine = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "stats",
+            "--selection",
+            &sel,
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ])
+        .output()
+        .expect("stats machine");
+    assert!(stats_machine.status.success());
+    assert_eq!(stats_all.stdout, stats_target.stdout);
+    assert_eq!(stats_all.stdout, stats_machine.stdout);
+
+    fs::write(&inv_log, "").expect("clear log");
+    let stats_stale = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "stats",
+            "--selection",
+            "stale",
+            "--id",
+            "/net/openvpn/v3/sessions/ses1",
+            "--json",
+        ])
+        .output()
+        .expect("stats stale");
+    assert!(!stats_stale.status.success());
+    let env: ErrorEnvelope = serde_json::from_slice(&stats_stale.stderr).expect("stale envelope");
+    assert_eq!(env.code, "stale_selection");
+    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+
+    // logs finite history and --follow --lines rejected without touching backend
+    for args in [
+        vec!["logs", "tun0", "--json"],
+        vec!["logs", "tun0", "--follow", "--lines", "10", "--json"],
+    ] {
+        let out = operettui_cmd(&home_dir, &xdg_dir)
+            .args(&args)
+            .output()
+            .expect("unsupported logs");
+        assert!(!out.status.success());
+        let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("err envelope");
+        assert_eq!(env.code, "unsupported_operation");
+    }
+    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+
+    // logs --selection stale rejected without touching backend
+    let logs_stale = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "logs",
+            "--selection",
+            "stale",
+            "--id",
+            "clean",
+            "--follow",
+            "--json",
+        ])
+        .output()
+        .expect("logs stale");
+    assert!(!logs_stale.status.success());
+    let env: ErrorEnvelope = serde_json::from_slice(&logs_stale.stderr).expect("stale logs env");
+    assert_eq!(env.code, "stale_selection");
+    assert!(fs::read_to_string(&inv_log).expect("log").is_empty());
+
+    // logs --follow clean EOF
+    let clean = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "logs",
+            "--selection",
+            &sel,
+            "--id",
+            "clean",
+            "--follow",
+            "--json",
+        ])
+        .output()
+        .expect("logs clean");
+    assert!(clean.status.success());
+    assert!(clean.stderr.is_empty());
+    let clean_lines: Vec<serde_json::Value> = String::from_utf8(clean.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("ndjson"))
+        .collect();
+    assert_eq!(clean_lines.len(), 2);
+    assert_eq!(clean_lines[0]["type"], "log");
+    assert_eq!(clean_lines[0]["level"], "status");
+    assert_eq!(clean_lines[0]["session"], "clean");
+    assert_eq!(clean_lines[1]["level"], "info");
+
+    // logs --follow mid-stream failure (exit 7)
+    let fail = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "logs",
+            "--selection",
+            &sel,
+            "--id",
+            "fail",
+            "--follow",
+            "--json",
+        ])
+        .output()
+        .expect("logs fail");
+    assert!(!fail.status.success());
+    let fail_lines: Vec<serde_json::Value> = String::from_utf8(fail.stdout)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("ndjson"))
+        .collect();
+    assert_eq!(fail_lines.len(), 1);
+    assert_eq!(fail_lines[0]["level"], "warn");
+    let fail_env: ErrorEnvelope = serde_json::from_slice(&fail.stderr).expect("err env");
+    assert_eq!(fail_env.code, "backend_failure");
+    assert!(fail_env.error.contains("exit 7"));
+
+    // logs --follow cancelled with SIGINT exits 130 and terminates child
+    let mut child = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "logs",
+            "--selection",
+            &sel,
+            "--id",
+            "sigint",
+            "--follow",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn logs sigint");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let read_n = reader.read_line(&mut first_line).expect("read first line");
+    assert!(read_n > 0);
+    let first_json: serde_json::Value = serde_json::from_str(&first_line).expect("first ndjson");
+    let log_child_pid: u32 = first_json["message"]
+        .as_str()
+        .expect("pid str")
+        .trim()
+        .parse()
+        .expect("pid u32");
+
+    let kill_status = StdCommand::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(kill_status.success());
+
+    let wait_status = child.wait().expect("wait operettui");
+    assert_eq!(wait_status.code(), Some(130));
+    let mut stderr_buf = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut stderr_buf)
+        .expect("read stderr");
+    assert!(stderr_buf.is_empty());
+
+    let child_pid_str = log_child_pid.to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let alive = StdCommand::new("kill")
+            .args(["-0", &child_pid_str])
+            .output()
+            .expect("kill -0")
+            .status
+            .success();
+        if !alive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !StdCommand::new("kill")
+            .args(["-0", &child_pid_str])
+            .output()
+            .expect("kill -0 final")
+            .status
+            .success(),
+        "log child PID {child_pid_str} should terminate after SIGINT"
+    );
+}
+
+#[test]
+fn v20_fake_binary_probe_fallback_and_no_tag_replay() {
+    let dir = TempDir::new("v20_bin");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    let inv_log = dir.path().join("inv.log");
+    let ovpn = dir.path().join("profile.ovpn");
+    fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&xdg_dir).expect("xdg");
+    fs::write(&ovpn, "client\n").expect("ovpn");
+
+    let script = write_executable_script(
+        dir.path(),
+        "fake_v20",
+        &format!(
+            r#"#!/usr/bin/env sh
+set -eu
+echo "$*" >> "{inv}"
+cmd="${{1:-}}"
+arg2="${{2:-}}"
+if [ "$arg2" = "--help" ]; then
+  case "$cmd" in
+    configs-list)
+      printf 'openvpn3: configs-list\n   -h | --help - Help\n'
+      exit 0 ;;
+    config-import)
+      printf 'openvpn3: config-import\n   -h | --help - Help\n   -c | --config FILE - Config\n   -p | --persistent - Persist\n'
+      exit 0 ;;
+    config-manage)
+      printf 'openvpn3: config-manage\n   -h | --help - Help\n   -o | --path PATH - Path\n   -r | --rename NAME - Rename\n'
+      exit 0 ;;
+    config-remove)
+      printf 'openvpn3: config-remove\n   -h | --help - Help\n   -o | --path PATH - Path\n'
+      exit 0 ;;
+    session-stats)
+      printf 'openvpn3: session-stats\n   -h | --help - Help\n   -o | --path PATH - Path\n'
+      exit 0 ;;
+    session-manage)
+      printf 'openvpn3: session-manage\n   -h | --help - Help\n   -P | --pause - Pause\n   -R | --resume - Resume\n   --restart - Restart\n'
+      exit 0 ;;
+    log)
+      printf 'openvpn3: log\n   -h | --help - Help\n   --session-path PATH - Path\n'
+      exit 0 ;;
+  esac
+fi
+case "$cmd" in
+  version)
+    printf 'OpenVPN3/Linux v20 (openvpn3)\nOpenVPN core 3.7.2 linux x86_64 64-bit\n'
+    ;;
+  configs-list)
+    if [ "$arg2" = "--json" ]; then
+      echo "openvpn3/configs-list: unrecognized option '--json'" >&2
+      exit 8
+    fi
+    cat <<'EOF'
+Configuration path
+Imported                        Last used                 Used
+Name                                                      Owner
+------------------------------------------------------------------------------
+/net/openvpn/v3/configuration/aaaaaaaa11111111bbbbbbbb22222222cccc
+Wed Dec  4 14:49:49 2024        Thu Dec  5 08:15:00 2024  5
+Legacy Office VPN                                         alice
+------------------------------------------------------------------------------
+EOF
+    ;;
+  sessions-list)
+    echo "No sessions available"
+    ;;
+  config-import)
+    case "$*" in
+      *--tag*)
+        echo "openvpn3/config-import: unrecognized option '--tag'" >&2
+        exit 8
+        ;;
+    esac
+    echo "Configuration imported.  Configuration path: /net/openvpn/v3/configuration/new"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+            inv = inv_log.display()
+        ),
+    );
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &script);
+
+    let probe_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--probe", "--json"])
+        .output()
+        .expect("probe");
+    assert!(probe_out.status.success());
+    let probe_json: BackendShowDto = serde_json::from_slice(&probe_out.stdout).expect("probe json");
+    let probe = probe_json.probe.expect("probe present");
+    assert!(probe.installed);
+    assert!(probe.runtime_ready);
+    assert!(!probe.capabilities.import_tags);
+    assert!(!probe.capabilities.log_history);
+    assert!(probe.capabilities.manage_config);
+
+    let configs_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["configs", "--json"])
+        .output()
+        .expect("configs fallback");
+    assert!(configs_out.status.success());
+    let configs_json: serde_json::Value =
+        serde_json::from_slice(&configs_out.stdout).expect("configs json");
+    assert_eq!(configs_json["configs"][0]["name"], "Legacy Office VPN");
+
+    fs::write(&inv_log, "").expect("clear log");
+    let tag_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args([
+            "config",
+            "import",
+            ovpn.to_str().expect("utf8"),
+            "--tag",
+            "corp",
+            "--json",
+        ])
+        .output()
+        .expect("import with tag");
+    assert!(!tag_out.status.success());
+    let env: ErrorEnvelope = serde_json::from_slice(&tag_out.stderr).expect("err envelope");
+    assert_eq!(env.code, "unsupported_operation");
+    let log_text = fs::read_to_string(&inv_log).expect("read log");
+    assert_eq!(
+        log_text
+            .lines()
+            .filter(|l| l.starts_with("config-import"))
+            .count(),
+        1,
+        "import --tag must not replay without --tag"
     );
 }
 

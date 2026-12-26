@@ -1,0 +1,1 @@
+openvpn3/session-stats: unrecognized option '--json'

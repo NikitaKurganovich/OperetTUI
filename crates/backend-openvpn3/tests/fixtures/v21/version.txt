@@ -1,0 +1,2 @@
+OpenVPN3/Linux v21 (openvpn3)
+OpenVPN core 3.8.2 linux x86_64 64-bit
