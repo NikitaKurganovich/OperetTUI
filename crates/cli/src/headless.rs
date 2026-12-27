@@ -296,45 +296,88 @@ impl<W: Write> LogOutputSink for SyncLogSink<W> {
 }
 
 #[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+struct PipeHangupWatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: mio::Waker,
+}
+
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+impl Drop for PipeHangupWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.waker.wake();
+    }
+}
+
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
 fn spawn_pipe_hangup_watcher(
     pipe_fd: std::os::unix::io::OwnedFd,
-) -> std::io::Result<(
-    std::os::unix::io::OwnedFd,
-    tokio::sync::watch::Receiver<bool>,
-)> {
-    use rustix::event::{PollFd, PollFlags, poll};
-    use rustix::io::Errno;
+) -> std::io::Result<(PipeHangupWatcher, tokio::sync::watch::Receiver<bool>)> {
+    use std::os::unix::io::AsRawFd as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    let (wake_rx, wake_tx) = rustix::pipe::pipe()?;
+    const PIPE_TOKEN: mio::Token = mio::Token(0);
+    const WAKE_TOKEN: mio::Token = mio::Token(1);
+
+    let mut poll = mio::Poll::new()?;
+    let waker = mio::Waker::new(poll.registry(), WAKE_TOKEN)?;
+    let raw_fd = pipe_fd.as_raw_fd();
+    poll.registry().register(
+        &mut mio::unix::SourceFd(&raw_fd),
+        PIPE_TOKEN,
+        mio::Interest::WRITABLE,
+    )?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
     let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
 
     tokio::task::spawn_blocking(move || {
+        let mut events = mio::Events::with_capacity(8);
         loop {
-            let mut fds = [
-                PollFd::new(&pipe_fd, PollFlags::empty()),
-                PollFd::new(&wake_rx, PollFlags::IN),
-            ];
-            match poll(&mut fds, None) {
-                Ok(_) => {
-                    if !fds[1].revents().is_empty() {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match poll.poll(&mut events, None) {
+                Ok(()) => {
+                    if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let revents = fds[0].revents();
-                    if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
-                        let _ = closed_tx.send(true);
+                    let mut should_break = false;
+                    for event in &events {
+                        match event.token() {
+                            WAKE_TOKEN => {
+                                should_break = true;
+                                break;
+                            }
+                            PIPE_TOKEN if event.is_write_closed() || event.is_error() => {
+                                let _ = closed_tx.send(true);
+                                should_break = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if should_break {
                         break;
                     }
                 }
-                Err(Errno::INTR) => {}
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
                 Err(_) => {
                     let _ = closed_tx.send(true);
                     break;
                 }
             }
         }
+        let _ = poll
+            .registry()
+            .deregister(&mut mio::unix::SourceFd(&raw_fd));
+        drop(poll);
+        drop(pipe_fd);
     });
 
-    Ok((wake_tx, closed_rx))
+    Ok((PipeHangupWatcher { stop, waker }, closed_rx))
 }
 
 /// Nonblocking Unix pipe sink supporting cancellable writes and quiet-pipe hangup detection.
@@ -343,7 +386,7 @@ pub struct UnixPipeSink {
     sender: Option<tokio::net::unix::pipe::Sender>,
     originally_nonblocking: bool,
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    wake_tx: Option<std::os::unix::io::OwnedFd>,
+    hangup_watcher: Option<PipeHangupWatcher>,
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     closed_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
@@ -358,17 +401,17 @@ impl UnixPipeSink {
             .is_ok_and(|flags| flags.contains(rustix::fs::OFlags::NONBLOCK));
         let sender = tokio::net::unix::pipe::Sender::from_owned_fd(fd)?;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let (wake_tx, closed_rx) = {
+        let (hangup_watcher, closed_rx) = {
             use std::os::unix::io::AsFd as _;
             let cloned = sender.as_fd().try_clone_to_owned()?;
-            let (wake_tx, closed_rx) = spawn_pipe_hangup_watcher(cloned)?;
-            (Some(wake_tx), Some(closed_rx))
+            let (watcher, closed_rx) = spawn_pipe_hangup_watcher(cloned)?;
+            (Some(watcher), Some(closed_rx))
         };
         Ok(Self {
             sender: Some(sender),
             originally_nonblocking,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            wake_tx,
+            hangup_watcher,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             closed_rx,
         })
@@ -378,19 +421,19 @@ impl UnixPipeSink {
     #[must_use]
     pub fn from_sender(sender: tokio::net::unix::pipe::Sender) -> Self {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let (wake_tx, closed_rx) = {
+        let (hangup_watcher, closed_rx) = {
             use std::os::unix::io::AsFd as _;
             sender
                 .as_fd()
                 .try_clone_to_owned()
                 .and_then(spawn_pipe_hangup_watcher)
-                .map_or((None, None), |(wake, rx)| (Some(wake), Some(rx)))
+                .map_or((None, None), |(watcher, rx)| (Some(watcher), Some(rx)))
         };
         Self {
             sender: Some(sender),
             originally_nonblocking: true,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            wake_tx,
+            hangup_watcher,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             closed_rx,
         }
@@ -402,7 +445,7 @@ impl Drop for UnixPipeSink {
     fn drop(&mut self) {
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
-            self.wake_tx.take();
+            self.hangup_watcher.take();
         }
         if let Some(sender) = self.sender.take()
             && !self.originally_nonblocking
@@ -2362,8 +2405,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pipe_hangup_watcher_detects_closed_reader_and_wakes_on_drop() {
-        let (rx, tx) = rustix::pipe::pipe().expect("rustix pipe");
-        let (_wake_tx, mut closed_rx) = spawn_pipe_hangup_watcher(tx).expect("spawn watcher");
+        // 1. Reader dropped after watcher starts.
+        let (rx, tx) = std::io::pipe().expect("std pipe");
+        let (_watcher, mut closed_rx) =
+            spawn_pipe_hangup_watcher(std::os::unix::io::OwnedFd::from(tx)).expect("spawn watcher");
         drop(rx);
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -2372,5 +2417,30 @@ mod tests {
         .await
         .expect("watcher detects reader close")
         .expect("watch channel open");
+
+        // 2. Reader already dropped before watcher starts.
+        let (rx, tx) = std::io::pipe().expect("std pipe pre-closed");
+        drop(rx);
+        let (_watcher, mut closed_rx) =
+            spawn_pipe_hangup_watcher(std::os::unix::io::OwnedFd::from(tx))
+                .expect("spawn watcher on closed pipe");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            closed_rx.wait_for(|&closed| closed),
+        )
+        .await
+        .expect("watcher detects pre-closed reader")
+        .expect("watch channel open");
+
+        // 3. Watcher dropped while reader remains open -> task wakes and exits cleanly.
+        let (_rx_keep_open, tx) = std::io::pipe().expect("std pipe live");
+        let (watcher, mut closed_rx) =
+            spawn_pipe_hangup_watcher(std::os::unix::io::OwnedFd::from(tx))
+                .expect("spawn live watcher");
+        drop(watcher);
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(2), closed_rx.changed())
+            .await
+            .expect("watcher exits promptly on drop");
+        assert!(changed.is_err());
     }
 }

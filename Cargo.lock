@@ -980,6 +980,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures",
+ "mio",
  "operettui-core",
  "rustix",
  "serde",

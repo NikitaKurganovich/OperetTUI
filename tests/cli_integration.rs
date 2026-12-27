@@ -317,7 +317,7 @@ esac
         .expect("line 2 present")
         .expect("line read successfully");
     assert_eq!(second.level, LogLevel::Warn);
-    drop(stream);
+    stream.shutdown().await;
 
     // Config import, remove, and rename via CliBackend
     let ovpn_file = dir.path().join("client.ovpn");
@@ -2445,6 +2445,7 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
 }
 
 fn wait_for_child_exit(
+    label: &str,
     child: &mut std::process::Child,
     timeout: Duration,
 ) -> std::process::ExitStatus {
@@ -2453,11 +2454,12 @@ fn wait_for_child_exit(
         if let Some(status) = child.try_wait().expect("try_wait") {
             return status;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "child process {} did not exit within {timeout:?}",
-            child.id()
-        );
+        if std::time::Instant::now() >= deadline {
+            let pid = child.id();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: child process {pid} did not exit within {timeout:?}");
+        }
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -2649,7 +2651,7 @@ esac
             .expect("SIGTERM flood")
             .success()
     );
-    let flood_status = wait_for_child_exit(&mut flood, Duration::from_secs(5));
+    let flood_status = wait_for_child_exit("flood", &mut flood, Duration::from_secs(5));
     assert_eq!(flood_status.code(), Some(143));
     assert!(wait_for_pid_exit(flood_pid, Duration::from_secs(5)));
 
@@ -2675,7 +2677,7 @@ esac
             .expect("SIGTERM startup")
             .success()
     );
-    let startup_status = wait_for_child_exit(&mut startup, Duration::from_secs(5));
+    let startup_status = wait_for_child_exit("startup", &mut startup, Duration::from_secs(5));
     assert_eq!(startup_status.code(), Some(143));
 
     // 4. Finding 4: SIGTERM waits for child's TERM cleanup handler before exiting 143.
@@ -2709,7 +2711,7 @@ esac
             .expect("SIGTERM graceful")
             .success()
     );
-    let g_status = wait_for_child_exit(&mut graceful, Duration::from_secs(5));
+    let g_status = wait_for_child_exit("graceful", &mut graceful, Duration::from_secs(5));
     assert_eq!(g_status.code(), Some(143));
     assert!(marker.exists(), "graceful TERM trap must have executed");
     assert!(wait_for_pid_exit(g_pid, Duration::from_secs(5)));
@@ -2739,7 +2741,7 @@ esac
         .parse()
         .expect("pid");
     drop(q_reader);
-    let q_status = wait_for_child_exit(&mut quiet, Duration::from_secs(5));
+    let q_status = wait_for_child_exit("quiet", &mut quiet, Duration::from_secs(5));
     assert_eq!(q_status.code(), Some(0));
     let mut q_err = String::new();
     quiet
