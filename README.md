@@ -149,6 +149,7 @@ operettui update [--check] [--force] [--with-omarchy] [--json]
   {"type":"log","backend":"openvpn3-linux","selection_identity":"v1:...","session":"/net/openvpn/v3/sessions/...","level":"status","message":"..."}
   ```
   `level` is one of `"error"`, `"warn"`, `"status"`, `"info"`, `"debug"`, or `"plain"`.
+  When live output is a pipe and an encoded line would exceed its atomic write limit, it is emitted as consecutive records with `fragment` values `"first"`, zero or more `"middle"`, and `"last"`. Concatenate their `message` fields to reconstruct the line; a missing `"last"` indicates an interrupted entry. Metadata and level are repeated. The field is omitted for unsplit records and finite history; raw-text output retains its existing splitting behavior.
 - Errors are reported on `stderr` (as `{ "ok": false, "code": "...", "error": "..." }` when `--json` is passed), preserving any records already emitted on `stdout`.
 - Exit statuses: `0` on clean EOF or broken pipe, `1` on startup/mid-stream/capability/stale-selection errors, `130` on `SIGINT` (Ctrl-C), and `143` on `SIGTERM`.
 - Interrupting or closing the pipe terminates the log reader subprocess cleanly without disconnecting the VPN tunnel.

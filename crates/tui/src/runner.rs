@@ -24,6 +24,7 @@ pub struct RunnerOptions {
 }
 
 const UI_TICK_INTERVAL: Duration = Duration::from_millis(500);
+const LOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct TerminalGuard {
     terminal: ratatui::DefaultTerminal,
@@ -60,10 +61,46 @@ impl ActiveLogTask {
             let _ = tx.send(());
         }
     }
+}
 
-    async fn shutdown(mut self) {
-        self.signal_stop();
-        let _ = self.handle.await;
+#[derive(Default)]
+struct LogTaskManager {
+    active: Option<ActiveLogTask>,
+    retiring: Vec<JoinHandle<()>>,
+}
+
+impl LogTaskManager {
+    fn reap_finished(&mut self) {
+        self.retiring.retain(|h| !h.is_finished());
+    }
+
+    fn is_active_for(&self, session_id: &operettui_core::domain::SessionId) -> bool {
+        self.active.as_ref().is_some_and(|current| {
+            &current.session_id == session_id && !current.handle.is_finished()
+        })
+    }
+
+    fn stop_active(&mut self) {
+        self.reap_finished();
+        if let Some(mut task) = self.active.take() {
+            task.signal_stop();
+            if !task.handle.is_finished() {
+                self.retiring.push(task.handle);
+            }
+        }
+    }
+
+    fn replace(&mut self, task: ActiveLogTask) {
+        self.stop_active();
+        self.active = Some(task);
+    }
+
+    async fn shutdown_all(&mut self, timeout: Duration) {
+        self.stop_active();
+        let handles = std::mem::take(&mut self.retiring);
+        if !handles.is_empty() {
+            let _ = tokio::time::timeout(timeout, futures::future::join_all(handles)).await;
+        }
     }
 }
 
@@ -79,163 +116,167 @@ pub async fn run_with_watcher(
     let startup_identity = vpn.selection_identity();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let mut active_log_task: Option<ActiveLogTask> = None;
+    let mut log_tasks = LogTaskManager::default();
 
-    let initial_cmds = {
-        let mut cmds = vec![
-            BackendCommand::FetchVersion,
-            BackendCommand::ProbeCapabilities,
-        ];
-        cmds.extend(app.tick(Instant::now()));
-        cmds
-    };
-    dispatch_commands_checked(
-        &mut app,
-        initial_cmds,
-        &vpn,
-        &options,
-        &event_tx,
-        &mut active_log_task,
-        watcher.as_ref(),
-        &startup_identity,
-        Instant::now(),
-    );
+    let loop_result: Result<()> = async {
+        let initial_cmds = {
+            let mut cmds = vec![
+                BackendCommand::FetchVersion,
+                BackendCommand::ProbeCapabilities,
+            ];
+            cmds.extend(app.tick(Instant::now()));
+            cmds
+        };
+        dispatch_commands_checked(
+            &mut app,
+            initial_cmds,
+            &vpn,
+            &options,
+            &event_tx,
+            &mut log_tasks,
+            watcher.as_ref(),
+            &startup_identity,
+            Instant::now(),
+        );
 
-    let mut term_events = EventStream::new();
-    let mut refresh_ticker = tokio::time::interval(options.refresh_interval);
-    refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip immediate first tick since initial RefreshAll was already dispatched.
-    refresh_ticker.tick().await;
+        let mut term_events = EventStream::new();
+        let mut refresh_ticker = tokio::time::interval(options.refresh_interval);
+        refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip immediate first tick since initial RefreshAll was already dispatched.
+        refresh_ticker.tick().await;
 
-    let mut ui_ticker = tokio::time::interval(UI_TICK_INTERVAL);
-    ui_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ui_ticker = tokio::time::interval(UI_TICK_INTERVAL);
+        ui_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(not(unix))]
-    let mut sigterm = ();
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        #[cfg(not(unix))]
+        let mut sigterm = ();
 
-    guard
-        .terminal
-        .draw(|frame| crate::ui::render(frame, &app))?;
+        guard
+            .terminal
+            .draw(|frame| crate::ui::render(frame, &app))?;
 
-    loop {
-        if app.should_quit() {
-            break;
-        }
+        loop {
+            if app.should_quit() {
+                break;
+            }
 
-        let mut needs_redraw = false;
+            let mut needs_redraw = false;
 
-        tokio::select! {
-            maybe_term = term_events.next() => {
-                match maybe_term {
-                    Some(Ok(Event::Key(key))) => {
-                        let cmds = app.handle_key(map_key_event(key));
+            tokio::select! {
+                maybe_term = term_events.next() => {
+                    match maybe_term {
+                        Some(Ok(Event::Key(key))) => {
+                            let cmds = app.handle_key(map_key_event(key));
+                            let _ = dispatch_commands_checked(
+                                &mut app,
+                                cmds,
+                                &vpn,
+                                &options,
+                                &event_tx,
+                                &mut log_tasks,
+                                watcher.as_ref(),
+                                &startup_identity,
+                                Instant::now(),
+                            );
+                            needs_redraw = true;
+                        }
+                        Some(Ok(Event::Resize(_, _))) => {
+                            needs_redraw = true;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            return Err(err.into());
+                        }
+                        None => {
+                            app.request_quit();
+                        }
+                    }
+                }
+                maybe_backend = event_rx.recv() => {
+                    if let Some(event) = maybe_backend {
+                        let cmds = app.apply_backend_event(event, Instant::now());
                         let _ = dispatch_commands_checked(
                             &mut app,
                             cmds,
                             &vpn,
                             &options,
                             &event_tx,
-                            &mut active_log_task,
+                            &mut log_tasks,
                             watcher.as_ref(),
                             &startup_identity,
                             Instant::now(),
                         );
                         needs_redraw = true;
                     }
-                    Some(Ok(Event::Resize(_, _))) => {
-                        needs_redraw = true;
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => {
-                        return Err(err.into());
-                    }
-                    None => {
-                        app.request_quit();
-                    }
                 }
-            }
-            maybe_backend = event_rx.recv() => {
-                if let Some(event) = maybe_backend {
-                    let cmds = app.apply_backend_event(event, Instant::now());
-                    let _ = dispatch_commands_checked(
-                        &mut app,
-                        cmds,
-                        &vpn,
-                        &options,
-                        &event_tx,
-                        &mut active_log_task,
-                        watcher.as_ref(),
-                        &startup_identity,
-                        Instant::now(),
-                    );
-                    needs_redraw = true;
-                }
-            }
-            _ = refresh_ticker.tick() => {
-                let now = Instant::now();
-                if app.selection_changed().is_none()
-                    && handle_selection_status(
-                        &mut app,
-                        watcher.check_selection(&startup_identity),
-                        &mut active_log_task,
-                        now,
-                    )
-                {
-                    needs_redraw = true;
-                } else {
-                    let cmds = app.tick(now);
-                    if !cmds.is_empty() {
-                        let changed = dispatch_commands_checked(
+                _ = refresh_ticker.tick() => {
+                    let now = Instant::now();
+                    if app.selection_changed().is_none()
+                        && handle_selection_status(
                             &mut app,
-                            cmds,
-                            &vpn,
-                            &options,
-                            &event_tx,
-                            &mut active_log_task,
-                            watcher.as_ref(),
-                            &startup_identity,
+                            watcher.check_selection(&startup_identity),
+                            &mut log_tasks,
                             now,
-                        );
-                        if changed || !app.should_quit() {
-                            needs_redraw = true;
+                        )
+                    {
+                        needs_redraw = true;
+                    } else {
+                        let cmds = app.tick(now);
+                        if !cmds.is_empty() {
+                            let changed = dispatch_commands_checked(
+                                &mut app,
+                                cmds,
+                                &vpn,
+                                &options,
+                                &event_tx,
+                                &mut log_tasks,
+                                watcher.as_ref(),
+                                &startup_identity,
+                                now,
+                            );
+                            if changed || !app.should_quit() {
+                                needs_redraw = true;
+                            }
                         }
                     }
                 }
-            }
-            _ = ui_ticker.tick() => {
-                let had_toast = app.toast().is_some();
-                app.expire_toast(Instant::now());
-                if had_toast && app.toast().is_none() {
-                    needs_redraw = true;
+                _ = ui_ticker.tick() => {
+                    log_tasks.reap_finished();
+                    let had_toast = app.toast().is_some();
+                    app.expire_toast(Instant::now());
+                    if had_toast && app.toast().is_none() {
+                        needs_redraw = true;
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    app.request_quit();
+                }
+                () = wait_sigterm(&mut sigterm) => {
+                    app.request_quit();
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
-                app.request_quit();
+
+            if app.should_quit() {
+                break;
             }
-            () = wait_sigterm(&mut sigterm) => {
-                app.request_quit();
+
+            if needs_redraw {
+                guard
+                    .terminal
+                    .draw(|frame| crate::ui::render(frame, &app))?;
             }
         }
 
-        if app.should_quit() {
-            break;
-        }
-
-        if needs_redraw {
-            guard
-                .terminal
-                .draw(|frame| crate::ui::render(frame, &app))?;
-        }
+        Ok(())
     }
+    .await;
 
     drop(guard);
-    if let Some(task) = active_log_task.take() {
-        task.shutdown().await;
-    }
-
-    Ok(())
+    log_tasks.shutdown_all(LOG_SHUTDOWN_TIMEOUT).await;
+    loop_result
 }
 
 #[cfg(unix)]
@@ -251,7 +292,7 @@ async fn wait_sigterm(_signal: &mut ()) {
 fn handle_selection_status(
     app: &mut App,
     status: SelectionStatus,
-    active_log_task: &mut Option<ActiveLogTask>,
+    log_tasks: &mut LogTaskManager,
     now: Instant,
 ) -> bool {
     let msg = match status {
@@ -263,9 +304,7 @@ fn handle_selection_status(
             "Backend configuration is invalid: {message}. Polling and logs stopped; fix config and restart OperetTUI."
         ),
     };
-    if let Some(mut task) = active_log_task.take() {
-        task.signal_stop();
-    }
+    log_tasks.stop_active();
     let _ = app.mark_selection_changed(msg, now);
     true
 }
@@ -277,7 +316,7 @@ fn dispatch_commands_checked(
     vpn: &VpnService,
     options: &RunnerOptions,
     tx: &mpsc::UnboundedSender<BackendEvent>,
-    active_log_task: &mut Option<ActiveLogTask>,
+    log_tasks: &mut LogTaskManager,
     watcher: &dyn SelectionWatcherPort,
     startup_identity: &SelectionIdentity,
     now: Instant,
@@ -292,13 +331,13 @@ fn dispatch_commands_checked(
         if handle_selection_status(
             app,
             watcher.check_selection(startup_identity),
-            active_log_task,
+            log_tasks,
             now,
         ) {
             return true;
         }
     }
-    dispatch_commands(commands, vpn, options, tx, active_log_task);
+    dispatch_commands(commands, vpn, options, tx, log_tasks);
     false
 }
 
@@ -307,7 +346,7 @@ fn dispatch_commands(
     vpn: &VpnService,
     options: &RunnerOptions,
     tx: &mpsc::UnboundedSender<BackendEvent>,
-    active_log_task: &mut Option<ActiveLogTask>,
+    log_tasks: &mut LogTaskManager,
 ) {
     for cmd in commands {
         match cmd {
@@ -425,85 +464,84 @@ fn dispatch_commands(
                 });
             }
             BackendCommand::AttachLogs { session_id } => {
-                if let Some(current) = active_log_task.as_ref()
-                    && session_id.as_ref() == Some(&current.session_id)
-                    && !current.handle.is_finished()
+                if session_id
+                    .as_ref()
+                    .is_some_and(|id| log_tasks.is_active_for(id))
                 {
                     continue;
                 }
 
-                if let Some(mut task) = active_log_task.take() {
-                    task.signal_stop();
-                }
+                let Some(id) = session_id else {
+                    log_tasks.stop_active();
+                    continue;
+                };
 
-                if let Some(id) = session_id {
-                    let vpn = vpn.clone();
-                    let tx = tx.clone();
-                    let log_level = options.log_level;
-                    let target_id = id.clone();
-                    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-                    let handle = tokio::spawn(async move {
-                        let stream_res = tokio::select! {
-                            biased;
-                            _ = &mut stop_rx => return,
-                            res = vpn.stream_logs(&target_id, log_level) => res,
-                        };
-                        match stream_res {
-                            Ok(mut stream) => {
-                                let mut reason = None;
-                                let mut stopped = false;
-                                loop {
-                                    let maybe_result = tokio::select! {
-                                        biased;
-                                        _ = &mut stop_rx => {
-                                            stopped = true;
-                                            break;
-                                        }
-                                        next = stream.next() => next,
-                                    };
-                                    let Some(result) = maybe_result else {
-                                        break;
-                                    };
-                                    let entry = match result {
-                                        Ok(entry) => entry,
-                                        Err(err) => {
-                                            reason = Some(err.to_string());
-                                            break;
-                                        }
-                                    };
-                                    if tx
-                                        .send(BackendEvent::LogReceived {
-                                            session_id: target_id.clone(),
-                                            entry,
-                                        })
-                                        .is_err()
-                                    {
+                let vpn = vpn.clone();
+                let tx = tx.clone();
+                let log_level = options.log_level;
+                let target_id = id.clone();
+                let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let handle = tokio::spawn(async move {
+                    let stream_res = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => return,
+                        res = vpn.stream_logs(&target_id, log_level) => res,
+                    };
+                    match stream_res {
+                        Ok(mut stream) => {
+                            let mut reason = None;
+                            let mut stopped = false;
+                            loop {
+                                let maybe_result = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_rx => {
                                         stopped = true;
                                         break;
                                     }
-                                }
-                                stream.shutdown().await;
-                                if !stopped {
-                                    let _ = tx.send(BackendEvent::LogStreamEnded {
-                                        session_id: target_id,
-                                        reason,
-                                    });
+                                    next = stream.next() => next,
+                                };
+                                let Some(result) = maybe_result else {
+                                    break;
+                                };
+                                let entry = match result {
+                                    Ok(entry) => entry,
+                                    Err(err) => {
+                                        reason = Some(err.to_string());
+                                        break;
+                                    }
+                                };
+                                if tx
+                                    .send(BackendEvent::LogReceived {
+                                        session_id: target_id.clone(),
+                                        entry,
+                                    })
+                                    .is_err()
+                                {
+                                    stopped = true;
+                                    break;
                                 }
                             }
-                            Err(err) => {
+                            stream.shutdown().await;
+                            if !stopped {
                                 let _ = tx.send(BackendEvent::LogStreamEnded {
                                     session_id: target_id,
-                                    reason: Some(err.to_string()),
+                                    reason,
                                 });
                             }
                         }
-                    });
-                    *active_log_task = Some(ActiveLogTask {
-                        session_id: id,
-                        stop_tx: Some(stop_tx),
-                        handle,
-                    });
-                }
+                        Err(err) => {
+                            let _ = tx.send(BackendEvent::LogStreamEnded {
+                                session_id: target_id,
+                                reason: Some(err.to_string()),
+                            });
+                        }
+                    }
+                });
+                log_tasks.replace(ActiveLogTask {
+                    session_id: id,
+                    stop_tx: Some(stop_tx),
+                    handle,
+                });
             }
         }
     }
@@ -739,11 +777,14 @@ mod tests {
         let log_handle = tokio::spawn(async move {
             let _ = stop_rx.await;
         });
-        let mut active_log_task = Some(ActiveLogTask {
-            session_id: SessionId::new("/ses/1"),
-            stop_tx: Some(stop_tx),
-            handle: log_handle,
-        });
+        let mut log_tasks = LogTaskManager {
+            active: Some(ActiveLogTask {
+                session_id: SessionId::new("/ses/1"),
+                stop_tx: Some(stop_tx),
+                handle: log_handle,
+            }),
+            retiring: Vec::new(),
+        };
         let mut app = App::new();
 
         let cmds = vec![
@@ -767,13 +808,13 @@ mod tests {
             &vpn,
             &options,
             &tx,
-            &mut active_log_task,
+            &mut log_tasks,
             &watcher,
             &startup_identity,
             Instant::now(),
         );
         assert!(changed);
-        assert!(active_log_task.is_none());
+        assert!(log_tasks.active.is_none());
         assert!(
             app.selection_changed()
                 .is_some_and(|m| m.contains("Active backend changed to `other`"))
@@ -803,11 +844,14 @@ mod tests {
         let log_handle = tokio::spawn(async move {
             let _ = stop_rx.await;
         });
-        let mut active_log_task = Some(ActiveLogTask {
-            session_id: SessionId::new("/ses/1"),
-            stop_tx: Some(stop_tx),
-            handle: log_handle,
-        });
+        let mut log_tasks = LogTaskManager {
+            active: Some(ActiveLogTask {
+                session_id: SessionId::new("/ses/1"),
+                stop_tx: Some(stop_tx),
+                handle: log_handle,
+            }),
+            retiring: Vec::new(),
+        };
         let mut app = App::new();
 
         let changed = dispatch_commands_checked(
@@ -818,13 +862,13 @@ mod tests {
             &vpn,
             &options,
             &tx,
-            &mut active_log_task,
+            &mut log_tasks,
             &watcher,
             &startup_identity,
             Instant::now(),
         );
         assert!(changed);
-        assert!(active_log_task.is_none());
+        assert!(log_tasks.active.is_none());
         assert!(
             app.selection_changed()
                 .is_some_and(|m| m.contains("Backend configuration is invalid: parse error"))
@@ -1075,7 +1119,7 @@ mod tests {
         assert!(app.capabilities().import_tags);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut active_log_task = None;
+        let mut log_tasks = LogTaskManager::default();
         let options = RunnerOptions {
             refresh_interval: Duration::from_secs(1),
             log_level: 3,
@@ -1085,7 +1129,7 @@ mod tests {
             &vpn,
             &options,
             &tx,
-            &mut active_log_task,
+            &mut log_tasks,
         );
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1108,5 +1152,295 @@ mod tests {
                 .and_then(|m| m.validation_error.as_deref())
                 .is_some_and(|e| e.contains("--tag"))
         );
+    }
+
+    struct ShutdownHookBackend {
+        a_done: Arc<std::sync::atomic::AtomicBool>,
+        b_done: Arc<std::sync::atomic::AtomicBool>,
+        a_started: tokio::sync::mpsc::UnboundedSender<()>,
+        b_started: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl VpnBackend for ShutdownHookBackend {
+        fn backend_name(&self) -> &'static str {
+            "shutdown-hook"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::permissive()
+        }
+
+        fn version<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<String>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok("v1".to_string()) })
+        }
+
+        fn list_configs<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = CoreResult<Vec<ConfigProfile>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn list_sessions<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<Vec<Session>>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn session_stats<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 SessionId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<SessionStats>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(SessionStats::default()) })
+        }
+
+        fn start_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 ConfigId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            unreachable!()
+        }
+
+        fn manage_session<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 SessionId,
+            _action: SessionAction,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            unreachable!()
+        }
+
+        fn stream_logs<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            session_id: &'life1 SessionId,
+            _level: u8,
+        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<LogStream>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let is_a = session_id.as_str() == "/ses/a";
+            let flag = if is_a {
+                Arc::clone(&self.a_done)
+            } else {
+                Arc::clone(&self.b_done)
+            };
+            let started = if is_a {
+                self.a_started.clone()
+            } else {
+                self.b_started.clone()
+            };
+            Box::pin(async move {
+                let _ = started.send(());
+                Ok(LogStream::with_shutdown(
+                    futures::stream::pending(),
+                    || async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        flag.store(true, Ordering::SeqCst);
+                    },
+                ))
+            })
+        }
+
+        fn import_config<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _req: &'life1 ImportConfigRequest,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ImportedConfig>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            unreachable!()
+        }
+
+        fn remove_config<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 ConfigId,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            unreachable!()
+        }
+
+        fn rename_config<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _id: &'life1 ConfigId,
+            _new_name: &'life2 str,
+        ) -> Pin<
+            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn log_tasks_shutdown_all_awaits_retiring_and_active_after_session_switch() {
+        let a_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+        let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+        let vpn = VpnService::new(Arc::new(ShutdownHookBackend {
+            a_done: Arc::clone(&a_done),
+            b_done: Arc::clone(&b_done),
+            a_started: a_tx,
+            b_started: b_tx,
+        }));
+        let options = RunnerOptions {
+            refresh_interval: Duration::from_secs(1),
+            log_level: 3,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut log_tasks = LogTaskManager::default();
+
+        dispatch_commands(
+            vec![BackendCommand::AttachLogs {
+                session_id: Some(SessionId::new("/ses/a")),
+            }],
+            &vpn,
+            &options,
+            &tx,
+            &mut log_tasks,
+        );
+        a_rx.recv().await.expect("session A started");
+
+        dispatch_commands(
+            vec![BackendCommand::AttachLogs {
+                session_id: Some(SessionId::new("/ses/b")),
+            }],
+            &vpn,
+            &options,
+            &tx,
+            &mut log_tasks,
+        );
+        b_rx.recv().await.expect("session B started");
+
+        assert_eq!(log_tasks.retiring.len(), 1);
+        log_tasks.shutdown_all(Duration::from_secs(2)).await;
+        assert!(
+            a_done.load(Ordering::SeqCst),
+            "session A shutdown must finish"
+        );
+        assert!(
+            b_done.load(Ordering::SeqCst),
+            "session B shutdown must finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn selection_invalidation_retains_log_task_until_shutdown_all() {
+        let a_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+        let (b_tx, _b_rx) = mpsc::unbounded_channel();
+        let vpn = VpnService::new(Arc::new(ShutdownHookBackend {
+            a_done: Arc::clone(&a_done),
+            b_done: Arc::clone(&b_done),
+            a_started: a_tx,
+            b_started: b_tx,
+        }));
+        let options = RunnerOptions {
+            refresh_interval: Duration::from_secs(1),
+            log_level: 3,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut log_tasks = LogTaskManager::default();
+        let mut app = App::new();
+
+        dispatch_commands(
+            vec![BackendCommand::AttachLogs {
+                session_id: Some(SessionId::new("/ses/a")),
+            }],
+            &vpn,
+            &options,
+            &tx,
+            &mut log_tasks,
+        );
+        a_rx.recv().await.expect("session A started");
+
+        let changed = handle_selection_status(
+            &mut app,
+            SelectionStatus::Invalid {
+                message: "bad config".to_string(),
+            },
+            &mut log_tasks,
+            Instant::now(),
+        );
+        assert!(changed);
+        assert!(log_tasks.active.is_none());
+        assert_eq!(log_tasks.retiring.len(), 1);
+
+        log_tasks.shutdown_all(Duration::from_secs(2)).await;
+        assert!(
+            a_done.load(Ordering::SeqCst),
+            "session A shutdown must finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn log_tasks_shutdown_all_is_bounded_by_timeout() {
+        let mut log_tasks = LogTaskManager::default();
+        log_tasks.retiring.push(tokio::spawn(async {
+            std::future::pending::<()>().await;
+        }));
+
+        let start = Instant::now();
+        log_tasks.shutdown_all(Duration::from_millis(50)).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

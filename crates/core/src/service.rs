@@ -313,13 +313,8 @@ impl VpnService {
             target,
             trimmed,
             |s| s.id.as_str(),
-            |s, t| s.config_name == t || s.device.as_deref() == Some(t),
-            |s, t| {
-                s.config_name.eq_ignore_ascii_case(t)
-                    || s.device
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(t))
-            },
+            Session::matches_alias_exact,
+            Session::matches_alias_ignore_ascii_case,
         )
         .map(SessionId::new)
     }
@@ -416,6 +411,7 @@ mod tests {
                 .map(|idx| Session {
                     id: SessionId::new(format!("ses:{idx}")),
                     config_name: format!("Profile{idx}"),
+                    lookup_names: Vec::new(),
                     created: None,
                     pid: None,
                     owner: None,
@@ -616,5 +612,60 @@ mod tests {
             Vec::<String>::new(),
             "backend must not be called when capability check fails"
         );
+    }
+
+    #[test]
+    fn resolves_sessions_by_undecorated_lookup_names_while_preserving_display_name() {
+        let mut fake = ConcurrencyFake::with_sessions(0, BackendCapabilities::permissive());
+        fake.sessions = vec![
+            Session {
+                id: SessionId::new("/net/openvpn/v3/sessions/renamed"),
+                config_name: "OldName  (Current name: NewName)".to_string(),
+                lookup_names: vec!["NewName".to_string(), "OldName".to_string()],
+                created: None,
+                pid: None,
+                owner: None,
+                device: None,
+                dco: None,
+                connected_to: None,
+                status: "Connection, Client paused".to_string(),
+                status_kind: SessionStatusKind::Paused,
+            },
+            Session {
+                id: SessionId::new("/net/openvpn/v3/sessions/deleted"),
+                config_name: "DeletedProfile  (Config not available)".to_string(),
+                lookup_names: vec!["DeletedProfile".to_string()],
+                created: None,
+                pid: None,
+                owner: None,
+                device: None,
+                dco: None,
+                connected_to: None,
+                status: "Web authentication required".to_string(),
+                status_kind: SessionStatusKind::AuthRequired,
+            },
+        ];
+        let service = VpnService::new(Arc::new(fake));
+
+        let by_new =
+            futures::executor::block_on(service.session_stats_for(Target::AliasOrId("NewName")))
+                .expect("resolve by new name");
+        assert_eq!(by_new.0.as_str(), "/net/openvpn/v3/sessions/renamed");
+
+        let by_new_ci =
+            futures::executor::block_on(service.session_stats_for(Target::AliasOrId("newname")))
+                .expect("resolve by new name case-insensitive");
+        assert_eq!(by_new_ci.0.as_str(), "/net/openvpn/v3/sessions/renamed");
+
+        let by_old =
+            futures::executor::block_on(service.session_stats_for(Target::AliasOrId("OldName")))
+                .expect("resolve by old name");
+        assert_eq!(by_old.0.as_str(), "/net/openvpn/v3/sessions/renamed");
+
+        let by_deleted = futures::executor::block_on(
+            service.stream_logs_for(Target::AliasOrId("DeletedProfile"), 4),
+        )
+        .expect("resolve logs by deleted profile name");
+        assert_eq!(by_deleted.0.as_str(), "/net/openvpn/v3/sessions/deleted");
     }
 }

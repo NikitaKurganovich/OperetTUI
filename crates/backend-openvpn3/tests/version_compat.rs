@@ -56,6 +56,14 @@ fn parses_v27_2_fixtures_accurately() {
     assert_eq!(configs[0].tags, vec!["work", "eu"]);
     assert!(configs[0].valid);
     assert_eq!(configs[0].use_count, 12);
+    assert_eq!(
+        configs[0].acl.as_ref().and_then(|a| a.locked_down),
+        Some(false)
+    );
+    assert_eq!(
+        configs[0].acl.as_ref().and_then(|a| a.public_access),
+        Some(false)
+    );
 
     let verbose = parse_configs_text(V27_2_CONFIGS_VERBOSE).expect("v27.2 verbose text");
     assert_eq!(verbose.len(), 2);
@@ -67,6 +75,8 @@ fn parses_v27_2_fixtures_accurately() {
         verbose[0].acl.as_ref().map(|a| a.owner.as_str()),
         Some("alice")
     );
+    assert_eq!(verbose[0].acl.as_ref().and_then(|a| a.locked_down), None);
+    assert_eq!(verbose[0].acl.as_ref().and_then(|a| a.public_access), None);
     assert_eq!(verbose[1].name, "Office EU Gateway");
     assert!(!verbose[1].valid);
     assert_eq!(verbose[1].last_used, None);
@@ -87,12 +97,14 @@ fn parses_v27_2_fixtures_accurately() {
         sessions[0].config_name,
         "DeletedProfile  (Config not available)"
     );
+    assert_eq!(sessions[0].lookup_names, vec!["DeletedProfile"]);
     assert_eq!(sessions[0].pid, None);
     assert_eq!(sessions[0].device, None);
     assert_eq!(sessions[0].connected_to, None);
     assert_eq!(sessions[0].status_kind, SessionStatusKind::AuthRequired);
 
     assert_eq!(sessions[1].config_name, "ExampleVPN");
+    assert_eq!(sessions[1].lookup_names, Vec::<String>::new());
     assert_eq!(sessions[1].pid, Some(26789));
     assert_eq!(sessions[1].owner.as_deref(), Some("alice"));
     assert_eq!(sessions[1].device.as_deref(), Some("tun0"));
@@ -102,6 +114,7 @@ fn parses_v27_2_fixtures_accurately() {
     );
 
     assert_eq!(sessions[2].config_name, "OldName  (Current name: NewName)");
+    assert_eq!(sessions[2].lookup_names, vec!["NewName", "OldName"]);
     assert_eq!(sessions[2].owner, None);
     assert_eq!(sessions[2].device, None);
     assert_eq!(sessions[2].pid, None);
@@ -188,6 +201,14 @@ fn parses_v21_and_v20_fixtures_accurately() {
     assert_eq!(
         v20_configs[0].acl.as_ref().map(|a| a.owner.as_str()),
         Some("alice")
+    );
+    assert_eq!(
+        v20_configs[0].acl.as_ref().and_then(|a| a.locked_down),
+        None
+    );
+    assert_eq!(
+        v20_configs[0].acl.as_ref().and_then(|a| a.public_access),
+        None
     );
     assert_eq!(v20_configs[1].name, "Unused Profile");
     assert_eq!(
@@ -293,6 +314,44 @@ fn parses_help_flags_and_classifies_unsupported_errors() {
         },
         "json"
     ));
+
+    for msg in [
+        "unknown option '--json.output'",
+        "unknown option --json.output",
+        "unknown option '--json,output'",
+        "unknown option --json,output",
+        "unknown option '--json-output'",
+        "unknown option '--json_format'",
+        "unknown option '--foo' (try '--json')",
+        "usage: openvpn3 configs-list [--json]\nunknown option '--foo'",
+    ] {
+        let err = ProcessError::CommandFailed {
+            command: "openvpn3 configs-list --json".to_string(),
+            code: Some(8),
+            message: msg.to_string(),
+        };
+        assert!(
+            !is_unsupported_flag_error(&err, "json"),
+            "expected false for: {msg}"
+        );
+    }
+
+    for (msg, flag) in [
+        ("unrecognized option '--json'", "json"),
+        ("unknown option: --json", "json"),
+        ("invalid option \"--tag\"", "tag"),
+        ("unrecognized option ‘--rename’", "rename"),
+    ] {
+        let err = ProcessError::CommandFailed {
+            command: "openvpn3".to_string(),
+            code: Some(8),
+            message: msg.to_string(),
+        };
+        assert!(
+            is_unsupported_flag_error(&err, flag),
+            "expected true for: {msg}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -651,5 +710,34 @@ esac
         assert!(probe.capabilities.manage_config);
         assert!(probe.capabilities.live_logs);
         assert!(!probe.capabilities.log_history);
+    }
+
+    #[tokio::test]
+    async fn does_not_fallback_or_cache_when_rejected_option_only_shares_prefix() {
+        let dir = TempDir::new("prefix_option_err");
+        let log = dir.path().join("calls.log");
+        let script = write_script(
+            dir.path(),
+            "fake_prefix_err",
+            &format!(
+                r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+echo "unknown option '--json.output'" >&2
+exit 8
+"#,
+                log = log.display()
+            ),
+        );
+
+        let backend = CliBackend::new(&script);
+        let first = backend.list_configs().await.expect_err("first fails");
+        assert!(matches!(first, Error::BackendFailure { .. }));
+        let second = backend.list_configs().await.expect_err("second fails");
+        assert!(matches!(second, Error::BackendFailure { .. }));
+
+        let recorded = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["configs-list --json", "configs-list --json"]);
     }
 }

@@ -67,8 +67,8 @@ backend_id!(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigAcl {
     pub owner: String,
-    pub locked_down: bool,
-    pub public_access: bool,
+    pub locked_down: Option<bool>,
+    pub public_access: Option<bool>,
 }
 
 /// A configuration profile known to the backend.
@@ -121,6 +121,7 @@ impl SessionStatusKind {
 pub struct Session {
     pub id: SessionId,
     pub config_name: String,
+    pub lookup_names: Vec<String>,
     pub created: Option<String>,
     pub pid: Option<u32>,
     pub owner: Option<String>,
@@ -129,6 +130,32 @@ pub struct Session {
     pub connected_to: Option<String>,
     pub status: String,
     pub status_kind: SessionStatusKind,
+}
+
+impl Session {
+    /// Returns `true` when `target` matches this session's display name,
+    /// undecorated lookup alias, or tunnel device exactly.
+    #[must_use]
+    pub fn matches_alias_exact(&self, target: &str) -> bool {
+        self.config_name == target
+            || self.lookup_names.iter().any(|name| name == target)
+            || self.device.as_deref() == Some(target)
+    }
+
+    /// Returns `true` when `target` matches this session's display name,
+    /// undecorated lookup alias, or tunnel device ignoring ASCII case.
+    #[must_use]
+    pub fn matches_alias_ignore_ascii_case(&self, target: &str) -> bool {
+        self.config_name.eq_ignore_ascii_case(target)
+            || self
+                .lookup_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(target))
+            || self
+                .device
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(target))
+    }
 }
 
 /// Per-session traffic and health statistics.

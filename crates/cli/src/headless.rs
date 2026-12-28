@@ -266,9 +266,24 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
     }
 }
 
+/// Atomic POSIX pipe write limit (including trailing `\n`).
+#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const ATOMIC_PIPE_RECORD_BYTES: usize = 4096;
+/// Atomic POSIX pipe write limit (including trailing `\n`).
+#[cfg(unix)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const ATOMIC_PIPE_RECORD_BYTES: usize = 512;
+
 /// Output sink for streaming `logs --follow` records with cancellable writes
 /// and independent hangup detection.
 pub trait LogOutputSink {
+    /// Maximum byte length (including trailing `\n`) of a single emitted record
+    /// so Unix pipe writes remain atomic (`<= PIPE_BUF`). `None` means unbounded.
+    fn max_record_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Writes a single formatted line and returns `Ok(false)` on broken pipe.
     fn write_line(&mut self, line: &str) -> impl Future<Output = Result<bool>>;
 
@@ -295,21 +310,124 @@ impl<W: Write> LogOutputSink for SyncLogSink<W> {
     }
 }
 
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
-struct PipeHangupWatcher {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    waker: mio::Waker,
+struct WriteRequest {
+    payload: Vec<u8>,
+    reply: tokio::sync::oneshot::Sender<std::io::Result<bool>>,
 }
 
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+fn write_payload_all<W: Write>(
+    writer: &mut W,
+    payload: &[u8],
+    reply: &tokio::sync::oneshot::Sender<std::io::Result<bool>>,
+) -> std::io::Result<bool> {
+    let mut written = 0;
+    while written < payload.len() {
+        match writer.write(&payload[written..]) {
+            Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero)),
+            Ok(n) => written += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(false),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                if reply.is_closed() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    loop {
+        match writer.flush() {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => return Ok(false),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                if reply.is_closed() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Cancellable [`LogOutputSink`] backed by a dedicated OS writer thread.
+///
+/// Using a standalone OS thread (rather than `spawn_blocking`) ensures that a
+/// writer stalled on a full pipe or flow-controlled terminal never blocks Tokio
+/// runtime shutdown or process exit on `SIGTERM`/`SIGINT`.
+pub struct BackgroundLogWriter {
+    tx: std::sync::mpsc::Sender<WriteRequest>,
+}
+
+impl BackgroundLogWriter {
+    /// Spawns a dedicated writer thread owning `writer`.
+    pub fn spawn<W: Write + Send + 'static>(mut writer: W) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<WriteRequest>();
+        std::thread::Builder::new()
+            .name("operettui-log-writer".into())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let result = write_payload_all(&mut writer, &req.payload, &req.reply);
+                    let keep_going = matches!(result, Ok(true));
+                    let _ = req.reply.send(result);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { tx })
+    }
+}
+
+impl LogOutputSink for BackgroundLogWriter {
+    async fn write_line(&mut self, line: &str) -> Result<bool> {
+        let mut payload = Vec::with_capacity(line.len() + 1);
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(WriteRequest {
+                payload,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(false);
+        }
+        match reply_rx.await {
+            Ok(Ok(keep_going)) => Ok(keep_going),
+            Ok(Err(err)) => Err(Error::Io(err)),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn closed(&mut self) -> impl Future<Output = ()> {
+        std::future::pending()
+    }
+}
+
+#[cfg(unix)]
+struct PipeHangupWatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    waker: std::sync::Arc<mio::Waker>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
 impl Drop for PipeHangupWatcher {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = self.waker.wake();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
-#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "android")))))]
+#[cfg(unix)]
 fn spawn_pipe_hangup_watcher(
     pipe_fd: std::os::unix::io::OwnedFd,
 ) -> std::io::Result<(PipeHangupWatcher, tokio::sync::watch::Receiver<bool>)> {
@@ -321,7 +439,8 @@ fn spawn_pipe_hangup_watcher(
     const WAKE_TOKEN: mio::Token = mio::Token(1);
 
     let mut poll = mio::Poll::new()?;
-    let waker = mio::Waker::new(poll.registry(), WAKE_TOKEN)?;
+    let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE_TOKEN)?);
+    let waker_keepalive = Arc::clone(&waker);
     let raw_fd = pipe_fd.as_raw_fd();
     poll.registry().register(
         &mut mio::unix::SourceFd(&raw_fd),
@@ -333,201 +452,167 @@ fn spawn_pipe_hangup_watcher(
     let stop_flag = Arc::clone(&stop);
     let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
 
-    tokio::task::spawn_blocking(move || {
-        let mut events = mio::Events::with_capacity(8);
-        loop {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            match poll.poll(&mut events, None) {
-                Ok(()) => {
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let mut should_break = false;
-                    for event in &events {
-                        match event.token() {
-                            WAKE_TOKEN => {
-                                should_break = true;
-                                break;
-                            }
-                            PIPE_TOKEN if event.is_write_closed() || event.is_error() => {
-                                let _ = closed_tx.send(true);
-                                should_break = true;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if should_break {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(_) => {
-                    let _ = closed_tx.send(true);
+    let join = std::thread::Builder::new()
+        .name("operettui-pipe-hangup".into())
+        .spawn(move || {
+            let mut events = mio::Events::with_capacity(8);
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
+                match poll.poll(&mut events, None) {
+                    Ok(()) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut should_break = false;
+                        for event in &events {
+                            match event.token() {
+                                WAKE_TOKEN => {
+                                    should_break = true;
+                                    break;
+                                }
+                                PIPE_TOKEN if event.is_write_closed() || event.is_error() => {
+                                    let _ = closed_tx.send(true);
+                                    should_break = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if should_break {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        let _ = closed_tx.send(true);
+                        break;
+                    }
+                }
             }
-        }
-        let _ = poll
-            .registry()
-            .deregister(&mut mio::unix::SourceFd(&raw_fd));
-        drop(poll);
-        drop(pipe_fd);
-    });
+            let _ = poll
+                .registry()
+                .deregister(&mut mio::unix::SourceFd(&raw_fd));
+            drop(poll);
+            drop(waker_keepalive);
+            drop(pipe_fd);
+        })?;
 
-    Ok((PipeHangupWatcher { stop, waker }, closed_rx))
+    Ok((
+        PipeHangupWatcher {
+            stop,
+            waker,
+            join: Some(join),
+        },
+        closed_rx,
+    ))
 }
 
-/// Nonblocking Unix pipe sink supporting cancellable writes and quiet-pipe hangup detection.
+/// Unix pipe sink supporting atomic `PIPE_BUF` records, cancellable writes,
+/// and quiet-pipe hangup detection without mutating `O_NONBLOCK`.
 #[cfg(unix)]
 pub struct UnixPipeSink {
-    sender: Option<tokio::net::unix::pipe::Sender>,
-    originally_nonblocking: bool,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    writer: BackgroundLogWriter,
+    max_record_bytes: usize,
     hangup_watcher: Option<PipeHangupWatcher>,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    closed_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    closed_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 #[cfg(unix)]
 impl UnixPipeSink {
-    /// Wraps an owned Unix pipe file descriptor in nonblocking async mode.
-    ///
-    /// Restores the original blocking flag on drop when this sink enabled `O_NONBLOCK`.
+    /// Wraps an owned Unix pipe file descriptor without changing its `O_NONBLOCK` flag.
     pub fn from_owned_fd(fd: std::os::unix::io::OwnedFd) -> std::io::Result<Self> {
-        let originally_nonblocking = rustix::fs::fcntl_getfl(&fd)
-            .is_ok_and(|flags| flags.contains(rustix::fs::OFlags::NONBLOCK));
-        let sender = tokio::net::unix::pipe::Sender::from_owned_fd(fd)?;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let (hangup_watcher, closed_rx) = {
-            use std::os::unix::io::AsFd as _;
-            let cloned = sender.as_fd().try_clone_to_owned()?;
-            let (watcher, closed_rx) = spawn_pipe_hangup_watcher(cloned)?;
-            (Some(watcher), Some(closed_rx))
-        };
+        let st = rustix::fs::fstat(&fd)?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Fifo {
+            return Err(std::io::Error::from(ErrorKind::InvalidInput));
+        }
+        let watch_fd = fd.try_clone()?;
+        let (hangup_watcher, closed_rx) = spawn_pipe_hangup_watcher(watch_fd)?;
+        let writer = BackgroundLogWriter::spawn(std::fs::File::from(fd))?;
         Ok(Self {
-            sender: Some(sender),
-            originally_nonblocking,
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            hangup_watcher,
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            writer,
+            max_record_bytes: ATOMIC_PIPE_RECORD_BYTES,
+            hangup_watcher: Some(hangup_watcher),
             closed_rx,
         })
-    }
-
-    /// Wraps an existing Tokio Unix pipe sender (primarily for testing).
-    #[must_use]
-    pub fn from_sender(sender: tokio::net::unix::pipe::Sender) -> Self {
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let (hangup_watcher, closed_rx) = {
-            use std::os::unix::io::AsFd as _;
-            sender
-                .as_fd()
-                .try_clone_to_owned()
-                .and_then(spawn_pipe_hangup_watcher)
-                .map_or((None, None), |(watcher, rx)| (Some(watcher), Some(rx)))
-        };
-        Self {
-            sender: Some(sender),
-            originally_nonblocking: true,
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            hangup_watcher,
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            closed_rx,
-        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for UnixPipeSink {
     fn drop(&mut self) {
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            self.hangup_watcher.take();
-        }
-        if let Some(sender) = self.sender.take()
-            && !self.originally_nonblocking
-        {
-            let _ = sender.into_blocking_fd();
-        }
+        self.hangup_watcher.take();
     }
 }
 
 #[cfg(unix)]
 impl LogOutputSink for UnixPipeSink {
+    fn max_record_bytes(&self) -> Option<usize> {
+        Some(self.max_record_bytes)
+    }
+
     async fn write_line(&mut self, line: &str) -> Result<bool> {
-        use tokio::io::AsyncWriteExt as _;
-
-        let Some(sender) = self.sender.as_mut() else {
-            return Ok(false);
-        };
-        let mut buf = String::with_capacity(line.len() + 1);
-        buf.push_str(line);
-        buf.push('\n');
-        match sender.write_all(buf.as_bytes()).await {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(false),
-            Err(err) => Err(Error::Io(err)),
-        }
+        self.writer.write_line(line).await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn closed(&mut self) {
-        let Some(sender) = self.sender.as_ref() else {
-            return;
-        };
-        loop {
-            match sender.ready(tokio::io::Interest::ERROR).await {
-                Ok(ready) if ready.is_error() || ready.is_write_closed() => return,
-                Ok(_) => tokio::task::yield_now().await,
-                Err(_) => return,
-            }
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    async fn closed(&mut self) {
-        if let Some(closed_rx) = self.closed_rx.as_mut() {
-            let _ = closed_rx.wait_for(|&closed| closed).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
+        let _ = self.closed_rx.wait_for(|&closed| closed).await;
     }
 }
 
-/// Process stdout sink that uses nonblocking async pipe I/O when stdout is a Unix pipe.
+/// Process stdout sink that uses atomic pipe writes on Unix FIFOs and a
+/// dedicated background writer thread for terminals, files, and Windows stdout.
 pub enum StdoutLogSink {
     #[cfg(unix)]
     Pipe(UnixPipeSink),
+    Background(BackgroundLogWriter),
     Sync(SyncLogSink<std::io::Stdout>),
 }
 
 impl StdoutLogSink {
-    /// Selects a nonblocking pipe sink when stdout is a Unix pipe, or synchronous stdout otherwise.
+    /// Selects a pipe sink for Unix FIFOs, a background OS writer thread for
+    /// terminals/files/other descriptors, or synchronous stdout as a last resort.
     #[must_use]
     pub fn from_stdout() -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsFd as _;
-            if let Ok(pipe) = std::io::stdout()
-                .as_fd()
-                .try_clone_to_owned()
-                .and_then(UnixPipeSink::from_owned_fd)
-            {
-                return Self::Pipe(pipe);
+            if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+                let is_fifo = rustix::fs::fstat(&fd).is_ok_and(|st| {
+                    rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Fifo
+                });
+                if is_fifo {
+                    if let Ok(pipe) = UnixPipeSink::from_owned_fd(fd) {
+                        return Self::Pipe(pipe);
+                    }
+                } else if let Ok(writer) = BackgroundLogWriter::spawn(std::fs::File::from(fd)) {
+                    return Self::Background(writer);
+                }
             }
+        }
+        if let Ok(writer) = BackgroundLogWriter::spawn(std::io::stdout()) {
+            return Self::Background(writer);
         }
         Self::Sync(SyncLogSink(std::io::stdout()))
     }
 }
 
 impl LogOutputSink for StdoutLogSink {
+    fn max_record_bytes(&self) -> Option<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Pipe(pipe) => pipe.max_record_bytes(),
+            Self::Background(writer) => writer.max_record_bytes(),
+            Self::Sync(sync) => sync.max_record_bytes(),
+        }
+    }
+
     async fn write_line(&mut self, line: &str) -> Result<bool> {
         match self {
             #[cfg(unix)]
             Self::Pipe(pipe) => pipe.write_line(line).await,
+            Self::Background(writer) => writer.write_line(line).await,
             Self::Sync(sync) => sync.write_line(line).await,
         }
     }
@@ -536,6 +621,7 @@ impl LogOutputSink for StdoutLogSink {
         match self {
             #[cfg(unix)]
             Self::Pipe(pipe) => pipe.closed().await,
+            Self::Background(writer) => writer.closed().await,
             Self::Sync(sync) => sync.closed().await,
         }
     }
@@ -585,14 +671,22 @@ where
             res = vpn.log_history_for(resolved.as_target(), lines) => res?,
         };
         for entry in &entries {
-            let line = format_log_entry(backend, &sel, resolved_id.as_str(), entry, req.json)?;
-            let keep_going = tokio::select! {
-                biased;
-                sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
-                res = sink.write_line(&line) => res?,
-            };
-            if !keep_going {
-                return Ok(FollowExit::BrokenPipe);
+            for line in format_log_records(
+                backend,
+                &sel,
+                resolved_id.as_str(),
+                entry,
+                req.json,
+                sink.max_record_bytes(),
+            )? {
+                let keep_going = tokio::select! {
+                    biased;
+                    sig = &mut cancel => return Ok(FollowExit::Cancelled(sig)),
+                    res = sink.write_line(&line) => res?,
+                };
+                if !keep_going {
+                    return Ok(FollowExit::BrokenPipe);
+                }
             }
         }
         let live = tokio::select! {
@@ -627,24 +721,33 @@ where
 
         match maybe_item {
             Some(Ok(entry)) => {
-                let line = format_log_entry(backend, &sel, session_id.as_str(), &entry, req.json)?;
-                let write_res = tokio::select! {
-                    biased;
-                    sig = &mut cancel => {
-                        stream.shutdown().await;
-                        return Ok(FollowExit::Cancelled(sig));
-                    }
-                    res = sink.write_line(&line) => res,
-                };
-                match write_res {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        stream.shutdown().await;
-                        return Ok(FollowExit::BrokenPipe);
-                    }
-                    Err(err) => {
-                        stream.shutdown().await;
-                        return Err(err);
+                let records = format_log_records(
+                    backend,
+                    &sel,
+                    session_id.as_str(),
+                    &entry,
+                    req.json,
+                    sink.max_record_bytes(),
+                )?;
+                for line in records {
+                    let write_res = tokio::select! {
+                        biased;
+                        sig = &mut cancel => {
+                            stream.shutdown().await;
+                            return Ok(FollowExit::Cancelled(sig));
+                        }
+                        res = sink.write_line(&line) => res,
+                    };
+                    match write_res {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            stream.shutdown().await;
+                            return Ok(FollowExit::BrokenPipe);
+                        }
+                        Err(err) => {
+                            stream.shutdown().await;
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -660,22 +763,138 @@ where
     }
 }
 
-fn format_log_entry(
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn format_log_records(
     backend: &str,
     selection_identity: &str,
     session_id: &str,
     entry: &LogEntry,
     json: bool,
-) -> Result<String> {
-    if json {
+    max_record_bytes: Option<usize>,
+) -> Result<Vec<String>> {
+    let single = if json {
         serialize_json(&LogRecordDto::log(
             backend,
             selection_identity,
             session_id,
             entry,
-        ))
+        ))?
     } else {
-        Ok(entry.raw.clone())
+        entry.raw.clone()
+    };
+
+    let Some(max_bytes) = max_record_bytes else {
+        return Ok(vec![single]);
+    };
+    if single.len() < max_bytes {
+        return Ok(vec![single]);
+    }
+
+    if json {
+        let empty_entry = LogEntry {
+            raw: String::new(),
+            level: entry.level,
+        };
+        let mut empty_record =
+            LogRecordDto::log(backend, selection_identity, session_id, &empty_entry);
+        empty_record.fragment = Some("middle".to_string());
+        let empty_len = serialize_json(&empty_record)?.len() + 1;
+        if empty_len > max_bytes {
+            return Err(Error::OutputSerialization {
+                context: "logs NDJSON".to_string(),
+                message: format!(
+                    "log record metadata exceeds atomic pipe limit ({max_bytes} bytes)"
+                ),
+            });
+        }
+        let budget = max_bytes - empty_len;
+        let mut records = Vec::new();
+        let mut chunk_start = 0;
+        let mut chunk_escaped_len = 0;
+        for (idx, ch) in entry.raw.char_indices() {
+            let escaped_len = json_escaped_char_len(ch);
+            if escaped_len > budget {
+                return Err(Error::OutputSerialization {
+                    context: "logs NDJSON".to_string(),
+                    message: format!(
+                        "log character exceeds remaining atomic pipe budget ({budget} bytes)"
+                    ),
+                });
+            }
+            if chunk_escaped_len + escaped_len > budget && idx > chunk_start {
+                let chunk_entry = LogEntry {
+                    raw: entry.raw[chunk_start..idx].to_string(),
+                    level: entry.level,
+                };
+                let mut record =
+                    LogRecordDto::log(backend, selection_identity, session_id, &chunk_entry);
+                record.fragment = Some(
+                    if records.is_empty() {
+                        "first"
+                    } else {
+                        "middle"
+                    }
+                    .to_string(),
+                );
+                let rec = serialize_json(&record)?;
+                if rec.len() + 1 > max_bytes {
+                    return Err(Error::OutputSerialization {
+                        context: "logs NDJSON".to_string(),
+                        message: format!(
+                            "split log record exceeds atomic pipe limit ({max_bytes} bytes)"
+                        ),
+                    });
+                }
+                records.push(rec);
+                chunk_start = idx;
+                chunk_escaped_len = 0;
+            }
+            chunk_escaped_len += escaped_len;
+        }
+        let chunk_entry = LogEntry {
+            raw: entry.raw[chunk_start..].to_string(),
+            level: entry.level,
+        };
+        let mut record = LogRecordDto::log(backend, selection_identity, session_id, &chunk_entry);
+        record.fragment = Some("last".to_string());
+        let rec = serialize_json(&record)?;
+        if rec.len() + 1 > max_bytes {
+            return Err(Error::OutputSerialization {
+                context: "logs NDJSON".to_string(),
+                message: format!("split log record exceeds atomic pipe limit ({max_bytes} bytes)"),
+            });
+        }
+        records.push(rec);
+        Ok(records)
+    } else {
+        if max_bytes < 5 {
+            return Err(Error::OutputSerialization {
+                context: "logs plain".to_string(),
+                message: format!("atomic pipe limit ({max_bytes} bytes) is too small"),
+            });
+        }
+        let budget = max_bytes - 1;
+        let mut records = Vec::new();
+        let mut chunk_start = 0;
+        let mut chunk_len = 0;
+        for (idx, ch) in entry.raw.char_indices() {
+            let ch_len = ch.len_utf8();
+            if chunk_len + ch_len > budget && idx > chunk_start {
+                records.push(entry.raw[chunk_start..idx].to_string());
+                chunk_start = idx;
+                chunk_len = 0;
+            }
+            chunk_len += ch_len;
+        }
+        records.push(entry.raw[chunk_start..].to_string());
+        Ok(records)
     }
 }
 
@@ -1028,6 +1247,7 @@ mod tests {
                 sessions: vec![Session {
                     id: SessionId::new("session:rack"),
                     config_name: "RackNerd".to_string(),
+                    lookup_names: Vec::new(),
                     created: None,
                     pid: Some(1234),
                     owner: Some("user".to_string()),
@@ -1967,6 +2187,7 @@ mod tests {
         backend.sessions.push(Session {
             id: SessionId::new("session:paused"),
             config_name: "PausedVPN".to_string(),
+            lookup_names: Vec::new(),
             created: None,
             pid: None,
             owner: None,
@@ -2325,8 +2546,9 @@ mod tests {
     #[tokio::test]
     async fn unix_pipe_sink_cancels_when_pipe_fills_and_exits_on_quiet_hangup() {
         // 1. Slow consumer fills pipe buffer -> SIGTERM still cancels promptly.
-        let (tx, _rx_keep_open) = tokio::net::unix::pipe::pipe().expect("create pipe");
-        let mut sink = UnixPipeSink::from_sender(tx);
+        let (_rx_keep_open, tx) = std::io::pipe().expect("create pipe");
+        let mut sink =
+            UnixPipeSink::from_owned_fd(std::os::unix::io::OwnedFd::from(tx)).expect("pipe sink");
         let mut flood_backend = LogFakeBackend::new(BackendCapabilities::permissive());
         flood_backend.pend_after_items = true;
         let dropped = flood_backend.dropped.clone();
@@ -2369,8 +2591,9 @@ mod tests {
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
 
         // 2. Quiet stream with consumer closing read end -> BrokenPipe promptly.
-        let (tx, rx) = tokio::net::unix::pipe::pipe().expect("create quiet pipe");
-        let mut sink = UnixPipeSink::from_sender(tx);
+        let (rx, tx) = std::io::pipe().expect("create quiet pipe");
+        let mut sink =
+            UnixPipeSink::from_owned_fd(std::os::unix::io::OwnedFd::from(tx)).expect("pipe sink");
         let mut quiet_backend = LogFakeBackend::new(BackendCapabilities::permissive());
         quiet_backend.pend_after_items = true;
         let dropped = quiet_backend.dropped.clone();
@@ -2400,6 +2623,261 @@ mod tests {
         .expect("hangup returns Ok");
         assert_eq!(exit, FollowExit::BrokenPipe);
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn format_log_records_splits_oversized_json_and_plain_lines_atomically() {
+        let max_bytes = 256;
+        let raw = "quote:\" slash:\\ ctrl:\x01 utf8:é rocket:🚀 ".repeat(20);
+        let entry = LogEntry {
+            raw: raw.clone(),
+            level: operettui_core::domain::LogLevel::Warn,
+        };
+
+        // JSON mode: every record + '\n' <= max_bytes and concatenating message matches raw.
+        let json_records = format_log_records("fake", "sel", "ses1", &entry, true, Some(max_bytes))
+            .expect("json split succeeds");
+        assert!(json_records.len() > 1);
+        let mut rebuilt = String::new();
+        for (i, rec) in json_records.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(rec).unwrap();
+            let expected = if i == 0 {
+                "first"
+            } else if i + 1 == json_records.len() {
+                "last"
+            } else {
+                "middle"
+            };
+            assert_eq!(value["fragment"], expected);
+            assert_eq!(value["backend"], "fake");
+            assert_eq!(value["selection_identity"], "sel");
+            assert_eq!(value["session"], "ses1");
+            assert_eq!(value["level"], "warn");
+            assert!(rec.len() < max_bytes, "record exceeded limit");
+            let dto: LogRecordDto = serde_json::from_str(rec).expect("valid LogRecordDto");
+            assert_eq!(dto.record_type, "log");
+            rebuilt.push_str(&dto.message);
+        }
+        assert_eq!(rebuilt, raw);
+
+        let small = LogEntry {
+            raw: "small".into(),
+            level: entry.level,
+        };
+        let unsplit =
+            format_log_records("fake", "sel", "ses1", &small, true, Some(max_bytes)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&unsplit[0]).unwrap();
+        assert!(value.get("fragment").is_none());
+        let history = format_log_records("fake", "sel", "ses1", &entry, true, None).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&history[0]).unwrap();
+        assert!(value.get("fragment").is_none());
+
+        // Plain mode: every record + '\n' <= max_bytes and concatenating matches raw.
+        let plain_records =
+            format_log_records("fake", "sel", "ses1", &entry, false, Some(max_bytes))
+                .expect("plain split succeeds");
+        assert!(plain_records.len() > 1);
+        let mut rebuilt_plain = String::new();
+        for rec in &plain_records {
+            assert!(rec.len() < max_bytes, "plain record exceeded limit");
+            rebuilt_plain.push_str(rec);
+        }
+        assert_eq!(rebuilt_plain, raw);
+
+        // Impossible metadata budget returns OutputSerialization error.
+        let err = format_log_records("fake", "sel", "ses1", &entry, true, Some(16))
+            .expect_err("metadata exceeds limit");
+        assert!(matches!(err, Error::OutputSerialization { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pipe_sink_flood_with_slow_reader_yields_only_valid_ndjson() {
+        use std::io::Read as _;
+
+        let (mut rx, tx) = std::io::pipe().expect("create pipe");
+        let mut sink =
+            UnixPipeSink::from_owned_fd(std::os::unix::io::OwnedFd::from(tx)).expect("pipe sink");
+        let mut flood_backend = LogFakeBackend::new(BackendCapabilities::permissive());
+        flood_backend.pend_after_items = true;
+        {
+            let big = "é🚀\"\\".repeat(4096);
+            let mut items = flood_backend.stream_items.lock().expect("lock");
+            for _ in 0..32 {
+                items.push(Ok(LogEntry {
+                    raw: big.clone(),
+                    level: operettui_core::domain::LogLevel::Info,
+                }));
+            }
+        }
+        let flood_backend = Arc::new(flood_backend);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let reader_handle = std::thread::spawn(move || {
+            let mut initial = [0u8; 100];
+            let initial_len = rx.read(&mut initial).expect("read initial chunk");
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = cancel_tx.send(CancelSignal::SigTerm);
+            let mut rest = Vec::new();
+            let _ = rx.read_to_end(&mut rest);
+            let mut all = initial[..initial_len].to_vec();
+            all.extend_from_slice(&rest);
+            all
+        });
+
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            execute_logs_follow(
+                &VpnService::new(flood_backend),
+                LogsFollowRequest {
+                    target: Some("tun0".to_string()),
+                    id: None,
+                    selection: None,
+                    lines: None,
+                    log_level: 4,
+                    json: true,
+                },
+                &mut sink,
+                async move { cancel_rx.await.unwrap_or(CancelSignal::SigTerm) },
+            ),
+        )
+        .await
+        .expect("pipe flood must cancel promptly")
+        .expect("cancel ok");
+        assert_eq!(exit, FollowExit::Cancelled(CancelSignal::SigTerm));
+        drop(sink);
+
+        let drained = reader_handle.join().expect("reader thread joined");
+        let text = String::from_utf8(drained).expect("valid utf8");
+        assert!(!text.is_empty());
+        assert!(text.ends_with('\n'));
+        for line in text.lines() {
+            let _dto: LogRecordDto = serde_json::from_str(line).expect("complete valid NDJSON");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_pipe_sink_never_mutates_o_nonblock_on_shared_pipe_description() {
+        let (mut rx, tx) = std::io::pipe().expect("create pipe");
+        let mut other_writer = tx.try_clone().expect("clone sibling writer");
+        let is_nonblock = |fd: &std::io::PipeWriter| {
+            rustix::fs::fcntl_getfl(fd)
+                .expect("fcntl_getfl")
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        };
+        assert!(!is_nonblock(&other_writer));
+
+        let mut sink =
+            UnixPipeSink::from_owned_fd(std::os::unix::io::OwnedFd::from(tx)).expect("pipe sink");
+        assert!(!is_nonblock(&other_writer));
+
+        let chunk = "a".repeat(2048);
+        for _ in 0..40 {
+            let write_fut = sink.write_line(&chunk);
+            if tokio::time::timeout(std::time::Duration::from_millis(20), write_fut)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(!is_nonblock(&other_writer));
+
+        let writer_thread = std::thread::spawn(move || other_writer.write_all(b"sibling\n"));
+        let mut buf = Vec::new();
+        let drain_thread = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let _ = rx.read_to_end(&mut buf);
+            buf
+        });
+        drop(sink);
+        writer_thread
+            .join()
+            .expect("writer thread joined")
+            .expect("sibling blocking write succeeded");
+        let drained = drain_thread.join().expect("drain thread joined");
+        assert!(String::from_utf8_lossy(&drained).contains("sibling\n"));
+    }
+
+    #[tokio::test]
+    async fn background_log_writer_cancels_promptly_while_terminal_write_is_stalled() {
+        struct StalledTerminalWriter {
+            gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            entered: Arc<tokio::sync::Notify>,
+            stalled_once: bool,
+        }
+
+        impl Write for StalledTerminalWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.stalled_once {
+                    self.stalled_once = true;
+                    self.entered.notify_waiters();
+                    let (lock, cvar) = &*self.gate;
+                    let mut released = lock.lock().expect("lock gate");
+                    while !*released {
+                        released = cvar.wait(released).expect("wait gate");
+                    }
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+
+        let mut sink = BackgroundLogWriter::spawn(StalledTerminalWriter {
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+            stalled_once: false,
+        })
+        .expect("spawn background writer");
+
+        let mut backend = LogFakeBackend::new(BackendCapabilities::permissive());
+        backend.pend_after_items = true;
+        let dropped = backend.dropped.clone();
+        backend
+            .stream_items
+            .lock()
+            .expect("lock")
+            .push(Ok(LogEntry {
+                raw: "stall here".to_string(),
+                level: operettui_core::domain::LogLevel::Info,
+            }));
+        let backend = Arc::new(backend);
+
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execute_logs_follow(
+                &VpnService::new(backend),
+                LogsFollowRequest {
+                    target: Some("tun0".to_string()),
+                    id: None,
+                    selection: None,
+                    lines: None,
+                    log_level: 4,
+                    json: false,
+                },
+                &mut sink,
+                async move {
+                    entered.notified().await;
+                    CancelSignal::SigTerm
+                },
+            ),
+        )
+        .await
+        .expect("must cancel while terminal write is stalled")
+        .expect("cancel returns Ok");
+        assert_eq!(exit, FollowExit::Cancelled(CancelSignal::SigTerm));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Release gate so the writer thread exits cleanly.
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("lock gate") = true;
+        cvar.notify_all();
     }
 
     #[cfg(unix)]

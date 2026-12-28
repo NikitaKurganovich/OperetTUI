@@ -290,8 +290,8 @@ fn split_config_name_and_owner(
         .filter(|owner| !is_placeholder_value(owner))
         .map(|owner| ConfigAcl {
             owner: owner.to_string(),
-            locked_down: false,
-            public_access: false,
+            locked_down: None,
+            public_access: None,
         });
     Ok((name.to_string(), acl))
 }
@@ -437,7 +437,11 @@ pub fn parse_configs_text(input: &str) -> Result<Vec<ConfigProfile>> {
             }
             continue;
         }
-        if line_trimmed.starts_with("/net/openvpn/v3/configuration/") && !current.is_empty() {
+        if current.len() >= 3
+            && !line.starts_with(char::is_whitespace)
+            && line_trimmed.starts_with("/net/openvpn/v3/configuration/")
+            && !line_trimmed.chars().any(char::is_whitespace)
+        {
             profiles.push(parse_config_text_block(&current, owner_col)?);
             current.clear();
         }
@@ -484,10 +488,12 @@ impl RawSessionBlock {
                 .unwrap_or(&path)
                 .to_string()
         });
+        let lookup_names = extract_session_lookup_names(&config_name);
 
         Some(Session {
             id: SessionId::new(path.clone()),
             config_name,
+            lookup_names,
             created: self.created,
             pid: self.pid,
             owner: self.owner,
@@ -500,20 +506,70 @@ impl RawSessionBlock {
     }
 }
 
+fn extract_session_lookup_names(config_name: &str) -> Vec<String> {
+    let trimmed = config_name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let bytes = trimmed.as_bytes();
+
+    // Case 1: renamed session, e.g. "OldName  (Current name: NewName)".
+    let marker = b"  (current name:";
+    // An old name containing this exact delimiter is inherently ambiguous.
+    if trimmed.ends_with(')')
+        && let Some(marker_pos) = bytes
+            .windows(marker.len())
+            .position(|part| part.eq_ignore_ascii_case(marker))
+        && marker_pos + marker.len() < bytes.len()
+    {
+        let orig = trimmed[..marker_pos].trim_end();
+        let curr = trimmed[marker_pos + marker.len()..trimmed.len() - 1].trim();
+        let mut names = Vec::new();
+        if !curr.is_empty() {
+            names.push(curr.to_string());
+        }
+        if !orig.is_empty() && orig != curr {
+            names.push(orig.to_string());
+        }
+        return names;
+    }
+
+    // Case 2: deleted profile suffix.
+    for suffix in [
+        b"(config not available)".as_slice(),
+        b"(configuration deleted)".as_slice(),
+    ] {
+        if bytes.len() > suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            let before = &trimmed[..bytes.len() - suffix.len()];
+            if before.ends_with(char::is_whitespace) {
+                let orig = before.trim_end();
+                if !orig.is_empty() {
+                    return vec![orig.to_string()];
+                }
+            }
+        }
+    }
+
+    Vec::new()
+}
+
 fn parse_session_device(raw: &str) -> (Option<String>, Option<bool>) {
     let trimmed = raw.trim();
     if is_placeholder_value(trimmed) {
         return (None, None);
     }
-    if trimmed.len() > 5
-        && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case("(dco)")
-        && trimmed[..trimmed.len() - 5].ends_with(char::is_whitespace)
-    {
-        let iface = trimmed[..trimmed.len() - 5].trim_end();
-        if iface.is_empty() || is_placeholder_value(iface) {
-            return (None, None);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"(dco)") {
+        let prefix = &trimmed[..bytes.len() - 5];
+        if prefix.ends_with(char::is_whitespace) {
+            let iface = prefix.trim_end();
+            if iface.is_empty() || is_placeholder_value(iface) {
+                return (None, None);
+            }
+            return (Some(iface.to_string()), Some(true));
         }
-        return (Some(iface.to_string()), Some(true));
     }
     (Some(trimmed.to_string()), None)
 }
@@ -591,12 +647,12 @@ pub fn parse_sessions_list(input: &str) -> Vec<Session> {
             }
         } else if let Some(rest) = trimmed.strip_prefix("Connected to:") {
             let val = rest.trim();
-            if !val.is_empty() {
+            if !is_placeholder_value(val) {
                 current.connected_to = Some(val.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("Session name:") {
             let val = rest.trim();
-            if !val.is_empty() {
+            if !is_placeholder_value(val) {
                 current.session_name = Some(val.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("Status:") {
@@ -740,8 +796,7 @@ pub fn parse_help_flags(help_stdout: &str) -> Option<BTreeSet<String>> {
     (saw_help_flag && !flags.is_empty()).then_some(flags)
 }
 
-fn is_hh_mm_ss(s: &str) -> bool {
-    let b = s.as_bytes();
+fn is_hh_mm_ss(b: &[u8]) -> bool {
     b.len() == 8
         && b[0].is_ascii_digit()
         && b[1].is_ascii_digit()
@@ -753,26 +808,29 @@ fn is_hh_mm_ss(s: &str) -> bool {
         && b[7].is_ascii_digit()
 }
 
-fn is_month_abbr(s: &str) -> bool {
+fn is_month_abbr(b: &[u8]) -> bool {
     matches!(
-        s,
-        "Jan"
-            | "Feb"
-            | "Mar"
-            | "Apr"
-            | "May"
-            | "Jun"
-            | "Jul"
-            | "Aug"
-            | "Sep"
-            | "Oct"
-            | "Nov"
-            | "Dec"
+        b,
+        b"Jan"
+            | b"Feb"
+            | b"Mar"
+            | b"Apr"
+            | b"May"
+            | b"Jun"
+            | b"Jul"
+            | b"Aug"
+            | b"Sep"
+            | b"Oct"
+            | b"Nov"
+            | b"Dec"
     )
 }
 
-fn is_weekday_abbr(s: &str) -> bool {
-    matches!(s, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+fn is_weekday_abbr(b: &[u8]) -> bool {
+    matches!(
+        b,
+        b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+    )
 }
 
 fn consume_iso_timestamp(s: &str) -> Option<&str> {
@@ -788,7 +846,10 @@ fn consume_iso_timestamp(s: &str) -> Option<&str> {
     }
     let mut rest = &s[10..];
     // Optional time portion: [ T]HH:MM:SS(.frac)?(Z|[+-]HH:MM)?
-    if rest.len() >= 9 && matches!(rest.as_bytes()[0], b' ' | b'T') && is_hh_mm_ss(&rest[1..9]) {
+    if rest.len() >= 9
+        && matches!(rest.as_bytes()[0], b' ' | b'T')
+        && is_hh_mm_ss(&rest.as_bytes()[1..9])
+    {
         rest = &rest[9..];
         if let Some(after_dot) = rest.strip_prefix('.') {
             let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
@@ -817,17 +878,17 @@ fn consume_iso_timestamp(s: &str) -> Option<&str> {
 fn consume_asctime_timestamp(s: &str) -> Option<&str> {
     // Format: "Wed Dec  4 14:49:49 2024 ..." or "Wed Dec 14 14:49:49 2024 ..."
     let b = s.as_bytes();
-    if b.len() < 24 || !s.is_char_boundary(24) {
+    if b.len() < 24 {
         return None;
     }
-    if !is_weekday_abbr(&s[0..3]) || b[3] != b' ' || !is_month_abbr(&s[4..7]) || b[7] != b' ' {
+    if !is_weekday_abbr(&b[0..3]) || b[3] != b' ' || !is_month_abbr(&b[4..7]) || b[7] != b' ' {
         return None;
     }
     let day_ok =
         (b[8] == b' ' && b[9].is_ascii_digit()) || (b[8].is_ascii_digit() && b[9].is_ascii_digit());
     if !day_ok
         || b[10] != b' '
-        || !is_hh_mm_ss(&s[11..19])
+        || !is_hh_mm_ss(&b[11..19])
         || b[19] != b' '
         || !b[20..24].iter().all(u8::is_ascii_digit)
     {
@@ -844,15 +905,15 @@ fn consume_asctime_timestamp(s: &str) -> Option<&str> {
 fn consume_syslog_timestamp(s: &str) -> Option<&str> {
     // Format: "Dec  4 14:49:49 ..." or "Dec 14 14:49:49 ..."
     let b = s.as_bytes();
-    if b.len() < 15 || !s.is_char_boundary(15) {
+    if b.len() < 15 {
         return None;
     }
-    if !is_month_abbr(&s[0..3]) || b[3] != b' ' {
+    if !is_month_abbr(&b[0..3]) || b[3] != b' ' {
         return None;
     }
     let day_ok =
         (b[4] == b' ' && b[5].is_ascii_digit()) || (b[4].is_ascii_digit() && b[5].is_ascii_digit());
-    if !day_ok || b[6] != b' ' || !is_hh_mm_ss(&s[7..15]) {
+    if !day_ok || b[6] != b' ' || !is_hh_mm_ss(&b[7..15]) {
         return None;
     }
     let rest = &s[15..];
@@ -1108,7 +1169,8 @@ Connected to: udp:142.11.255.34:1194
         assert!(cfg.valid);
         let acl = cfg.acl.as_ref().expect("acl present");
         assert_eq!(acl.owner, "babananick");
-        assert!(!acl.locked_down);
+        assert_eq!(acl.locked_down, Some(false));
+        assert_eq!(acl.public_access, Some(false));
     }
 
     #[test]
@@ -1546,5 +1608,186 @@ Wed Dec  4 14:49:49 2024                                  1
             parse_log_line("2026-12-18T22:19:15.123Z Client INFO: started").level,
             LogLevel::Info
         );
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_in_device_and_log_timestamps_without_panicking() {
+        let sessions = parse_sessions_list(
+            "\
+        Path: /net/openvpn/v3/sessions/u1
+       Owner: alice                                  Device: tün123
+ Config name: Utf8Vpn
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/u2
+       Owner: alice                                  Device: tün0 (DCO)
+ Config name: Utf8Dco
+      Status: Connection, Client connected",
+        );
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].device.as_deref(), Some("tün0"));
+        assert_eq!(sessions[0].dco, Some(true));
+        assert_eq!(sessions[1].device.as_deref(), Some("tün123"));
+        assert_eq!(sessions[1].dco, None);
+
+        let _ = parse_log_line("éééééééééééééééé [INFO] msg");
+        let _ = parse_log_line("éééééééé [WARN] syslog");
+        let _ = parse_log_line("2026-12-05 aééééé [ERROR] iso");
+    }
+
+    #[test]
+    fn distinguishes_unknown_text_acl_flags_from_explicit_json_flags() {
+        let legacy = "\
+Configuration path
+Imported                          Last used                 Used
+Name                                                        Owner
+-----------------------------------------------------------------------------
+/net/openvpn/v3/configuration/a1
+2026-12-04 14:49:49               (never)                   0
+LegacyProfile                                               alice
+-----------------------------------------------------------------------------";
+        let profiles = parse_configs_text(legacy).expect("legacy table");
+        let acl = profiles[0].acl.as_ref().expect("acl present");
+        assert_eq!(acl.owner, "alice");
+        assert_eq!(acl.locked_down, None);
+        assert_eq!(acl.public_access, None);
+
+        let omitted_json = r#"{
+            "/net/openvpn/v3/configuration/a1": {
+                "name": "Omitted",
+                "acl": { "owner": "alice" }
+            }
+        }"#;
+        let omitted = parse_configs_json(omitted_json).expect("omitted acl flags");
+        let omitted_acl = omitted[0].acl.as_ref().expect("acl present");
+        assert_eq!(omitted_acl.locked_down, None);
+        assert_eq!(omitted_acl.public_access, None);
+
+        let explicit_json = r#"{
+            "/net/openvpn/v3/configuration/a1": {
+                "name": "Explicit",
+                "acl": { "owner": "alice", "locked_down": false, "public_access": false }
+            }
+        }"#;
+        let explicit = parse_configs_json(explicit_json).expect("explicit acl flags");
+        let explicit_acl = explicit[0].acl.as_ref().expect("acl present");
+        assert_eq!(explicit_acl.locked_down, Some(false));
+        assert_eq!(explicit_acl.public_access, Some(false));
+    }
+
+    #[test]
+    fn parses_config_name_matching_path_prefix_and_wrapped_tag_continuations() {
+        let text_with_blank = "\
+/net/openvpn/v3/configuration/c1
+2026-12-04 14:49:49               (never)                   1
+/net/openvpn/v3/configuration/team                          alice
+Tags: prod,
+      /net/openvpn/v3/configuration/tag-continuation
+
+/net/openvpn/v3/configuration/c2
+2026-12-04 15:00:00               (never)                   2
+/net/openvpn/v3/configuration/no-owner";
+        let profiles = parse_configs_text(text_with_blank).expect("configs with blank sep");
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "/net/openvpn/v3/configuration/no-owner");
+        assert_eq!(profiles[0].acl, None);
+        assert_eq!(profiles[1].name, "/net/openvpn/v3/configuration/team");
+        assert_eq!(
+            profiles[1].acl.as_ref().map(|a| a.owner.as_str()),
+            Some("alice")
+        );
+        assert_eq!(
+            profiles[1].tags,
+            vec!["prod", "/net/openvpn/v3/configuration/tag-continuation"]
+        );
+
+        let text_adjacent = "\
+/net/openvpn/v3/configuration/c1
+2026-12-04 14:49:49               (never)                   1
+/net/openvpn/v3/configuration/team                          alice
+/net/openvpn/v3/configuration/c2
+2026-12-04 15:00:00               (never)                   2
+NormalProfile                                               bob";
+        let adjacent = parse_configs_text(text_adjacent).expect("adjacent configs");
+        assert_eq!(adjacent.len(), 2);
+        assert_eq!(adjacent[0].name, "/net/openvpn/v3/configuration/team");
+        assert_eq!(adjacent[1].name, "NormalProfile");
+    }
+
+    #[test]
+    fn extracts_renamed_session_with_unbalanced_old_name() {
+        assert_eq!(
+            extract_session_lookup_names("Old (draft  (Current name: NewName)"),
+            vec!["NewName", "Old (draft"]
+        );
+    }
+
+    #[test]
+    fn extracts_session_lookup_names_safely() {
+        assert_eq!(
+            extract_session_lookup_names("Old  (Current name: New (Current name: EU))"),
+            vec!["New (Current name: EU)", "Old"]
+        );
+        assert_eq!(
+            extract_session_lookup_names("Old  (Current name: New  (Current name: EU))"),
+            vec!["New  (Current name: EU)", "Old"]
+        );
+        assert!(extract_session_lookup_names("OldName (Current name: NewName)").is_empty());
+        assert_eq!(
+            extract_session_lookup_names("Office (EU)"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_session_lookup_names("Old (EU)  (Current name: New (US))"),
+            vec!["New (US)".to_string(), "Old (EU)".to_string()]
+        );
+        assert_eq!(
+            extract_session_lookup_names("Büro  (Current name: Hauptbüro)"),
+            vec!["Hauptbüro".to_string(), "Büro".to_string()]
+        );
+        assert_eq!(
+            extract_session_lookup_names("Legacy  (Config not available)"),
+            vec!["Legacy".to_string()]
+        );
+    }
+
+    #[test]
+    fn normalizes_placeholder_connected_to_and_session_name() {
+        let text = "\
+        Path: /net/openvpn/v3/sessions/p1
+ Config name: PlaceholderSessionName
+Session name: (None)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/p2
+ Config name: DashSessionName
+Session name: -
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/p3
+ Config name: NotAvailSessionName
+Session name: (not available)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/p4
+ Config name: ConnectedToNoneOnly
+Connected to: (None)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/p5
+ Config name: FallbackToRealSessionName
+Connected to: (None)
+Session name: 198.51.100.30:1194 (udp)
+      Status: Connection, Client connected";
+        let sessions = parse_sessions_list(text);
+        assert_eq!(sessions.len(), 5);
+        assert_eq!(sessions[0].connected_to, None);
+        assert_eq!(sessions[1].connected_to, None);
+        assert_eq!(
+            sessions[2].connected_to.as_deref(),
+            Some("198.51.100.30:1194 (udp)")
+        );
+        assert_eq!(sessions[3].connected_to, None);
+        assert_eq!(sessions[4].connected_to, None);
     }
 }

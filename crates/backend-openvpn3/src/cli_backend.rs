@@ -233,14 +233,59 @@ pub fn is_unsupported_flag_error(err: &ProcessError, flag: &str) -> bool {
     let ProcessError::CommandFailed { message, .. } = err else {
         return false;
     };
-    let lower = message.to_ascii_lowercase();
+    if flag.is_empty() {
+        return false;
+    }
     let needle = format!("--{}", flag.to_ascii_lowercase());
-    let mentions_flag = lower.contains(&needle);
-    let unsupported_phrase = lower.contains("unrecognized option")
-        || lower.contains("unknown option")
-        || lower.contains("unknown argument")
-        || lower.contains("invalid option");
-    mentions_flag && unsupported_phrase
+    let phrases = [
+        "unrecognized option",
+        "unknown option",
+        "unknown argument",
+        "invalid option",
+    ];
+    for line in message.lines() {
+        let lower = line.to_ascii_lowercase();
+        for phrase in phrases {
+            let mut offset = 0;
+            while let Some(rel) = lower[offset..].find(phrase) {
+                let start = offset + rel;
+                let prev_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+                let after_start = start + phrase.len();
+                offset = after_start;
+                if !prev_ok {
+                    continue;
+                }
+                let after = &lower[after_start..];
+                if !matches!(after.as_bytes().first(), Some(b' ' | b'\t' | b':')) {
+                    continue;
+                }
+                let mut rest = after.trim_start_matches([' ', '\t', ':']);
+                let closing_quote = match rest.chars().next() {
+                    Some('\'') => Some('\''),
+                    Some('"') => Some('"'),
+                    Some('`') => Some('`'),
+                    Some('‘') => Some('’'),
+                    Some('“') => Some('”'),
+                    _ => None,
+                };
+                if closing_quote.is_some() {
+                    rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+                }
+                if let Some(tail) = rest.strip_prefix(&needle) {
+                    let boundary_ok = match closing_quote {
+                        Some(quote) => tail.starts_with(quote),
+                        None => {
+                            tail.is_empty() || tail.chars().next().is_some_and(char::is_whitespace)
+                        }
+                    };
+                    if boundary_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// [`VpnBackend`] implementation that shells out to the `openvpn3` CLI.

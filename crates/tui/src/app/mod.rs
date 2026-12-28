@@ -1617,6 +1617,7 @@ mod tests {
         Session {
             id: SessionId::new(path),
             config_name: name.to_string(),
+            lookup_names: Vec::new(),
             created: None,
             pid: None,
             owner: None,

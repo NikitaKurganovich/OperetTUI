@@ -1459,6 +1459,7 @@ impl VpnBackend for FakeBackend {
             Ok(vec![Session {
                 id: SessionId::new("ses:shared"),
                 config_name: "Shared".to_string(),
+                lookup_names: Vec::new(),
                 created: None,
                 pid: None,
                 owner: None,
@@ -2344,7 +2345,17 @@ Legacy Office VPN                                         alice
 EOF
     ;;
   sessions-list)
-    echo "No sessions available"
+    cat <<'EOF'
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/ses_none
+     Created: Thu Dec  5 08:15:00 2024                       PID: 12345
+       Owner: alice                                          Device: tun0
+ Session name: (None)
+ Config name: Legacy Office VPN
+Connected to: (None)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+EOF
     ;;
   config-import)
     case "$*" in
@@ -2386,6 +2397,26 @@ esac
     let configs_json: serde_json::Value =
         serde_json::from_slice(&configs_out.stdout).expect("configs json");
     assert_eq!(configs_json["configs"][0]["name"], "Legacy Office VPN");
+    assert_eq!(configs_json["configs"][0]["acl"]["owner"], "alice");
+    assert!(
+        configs_json["configs"][0]["acl"]
+            .get("public_access")
+            .is_none()
+    );
+    assert!(
+        configs_json["configs"][0]["acl"]
+            .get("locked_down")
+            .is_none()
+    );
+
+    let sessions_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["sessions", "--json"])
+        .output()
+        .expect("sessions fallback");
+    assert!(sessions_out.status.success());
+    let sessions_json: serde_json::Value =
+        serde_json::from_slice(&sessions_out.stdout).expect("sessions json");
+    assert!(sessions_json["sessions"][0]["connected_to"].is_null());
 
     fs::write(&inv_log, "").expect("clear log");
     let tag_out = operettui_cmd(&home_dir, &xdg_dir)
@@ -2562,7 +2593,7 @@ case "$cmd" in
         ;;
       flood)
         printf 'PID=%s\n' "$$"
-        line="$(printf '%01024d' 0)"
+        line="$(printf '%08192d' 0)"
         while true; do
           printf '%s\n' "$line"
         done
@@ -2654,6 +2685,13 @@ esac
     let flood_status = wait_for_child_exit("flood", &mut flood, Duration::from_secs(5));
     assert_eq!(flood_status.code(), Some(143));
     assert!(wait_for_pid_exit(flood_pid, Duration::from_secs(5)));
+    let mut drained = Vec::new();
+    flood_reader.read_to_end(&mut drained).expect("drain flood");
+    let drained_text = String::from_utf8(drained).expect("flood utf8");
+    assert!(drained_text.ends_with('\n'));
+    for line in drained_text.lines() {
+        let _val: serde_json::Value = serde_json::from_str(line).expect("valid NDJSON line");
+    }
 
     // 3. Finding 3: SIGTERM during sessions-list lookup returns 143 promptly.
     let mut startup = operettui_cmd(&home_dir, &xdg_dir)
@@ -2879,4 +2917,107 @@ esac
     );
     let outcome: CommandOutcome = serde_json::from_slice(&conn_out.stdout).expect("outcome");
     assert_eq!(outcome.target, "/net/openvpn/v3/configuration/cfg_57");
+}
+
+#[test]
+fn v27_renamed_config_session_target_resolution() {
+    let dir = TempDir::new("v27_renamed");
+    let home_dir = dir.path().join("home");
+    let xdg_dir = dir.path().join("xdg");
+    fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&xdg_dir).expect("xdg");
+
+    let script = write_executable_script(
+        dir.path(),
+        "fake_v27_renamed",
+        r#"#!/usr/bin/env sh
+set -eu
+cmd="${1:-}"
+case "$cmd" in
+  version)
+    printf 'OpenVPN3/Linux v27.2 (openvpn3)\n'
+    ;;
+  sessions-list)
+    cat <<'EOF'
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/ses_renamed
+     Created: 2026-12-04 14:49:59                       PID: 12345
+       Owner: tester                                 Device: tun0
+ Config name: OldName  (Current name: NewName)
+Connected to: udp:198.51.100.10:1194
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+EOF
+    ;;
+  session-stats)
+    cat <<'EOF'
+{
+  "BYTES_IN": 100,
+  "BYTES_OUT": 200,
+  "KEEPALIVE_TIMEOUT": 0,
+  "N_RECONNECT": 0,
+  "PACKETS_IN": 1,
+  "PACKETS_OUT": 2,
+  "TUN_BYTES_IN": 80,
+  "TUN_BYTES_OUT": 160,
+  "TUN_PACKETS_IN": 1,
+  "TUN_PACKETS_OUT": 2
+}
+EOF
+    ;;
+  log)
+    printf 'renamed session log line\n'
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+    );
+    configure_fake_openvpn3(&home_dir, &xdg_dir, &script);
+
+    let sessions_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["sessions", "--json"])
+        .output()
+        .expect("sessions");
+    assert!(sessions_out.status.success());
+    let sessions_json: serde_json::Value =
+        serde_json::from_slice(&sessions_out.stdout).expect("sessions json");
+    assert_eq!(
+        sessions_json["sessions"][0]["config_name"],
+        "OldName  (Current name: NewName)"
+    );
+
+    let stats_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["stats", "NewName", "--json"])
+        .output()
+        .expect("stats NewName");
+    assert!(
+        stats_out.status.success(),
+        "stats failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_out.stdout).expect("stats json");
+    assert!(
+        stats_json["stats"]
+            .get("/net/openvpn/v3/sessions/ses_renamed")
+            .is_some()
+    );
+
+    let logs_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["logs", "NewName", "--follow", "--json"])
+        .output()
+        .expect("logs NewName");
+    assert!(
+        logs_out.status.success(),
+        "logs failed: {}",
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+    let logs_text = String::from_utf8(logs_out.stdout).expect("logs utf8");
+    let first: serde_json::Value =
+        serde_json::from_str(logs_text.lines().next().expect("log line")).expect("ndjson");
+    assert_eq!(first["session"], "/net/openvpn/v3/sessions/ses_renamed");
+    assert_eq!(first["message"], "renamed session log line");
 }

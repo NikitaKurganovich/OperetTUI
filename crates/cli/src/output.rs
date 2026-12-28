@@ -26,10 +26,10 @@ use operettui_core::domain::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAclDto {
     pub owner: String,
-    #[serde(default)]
-    pub locked_down: bool,
-    #[serde(default)]
-    pub public_access: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_down: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_access: Option<bool>,
 }
 
 impl From<&ConfigAcl> for ConfigAclDto {
@@ -472,6 +472,8 @@ pub struct LogRecordDto {
     pub session: String,
     pub level: LogLevelDto,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fragment: Option<String>,
 }
 
 impl LogRecordDto {
@@ -490,6 +492,7 @@ impl LogRecordDto {
             session: session.into(),
             level: entry.level.into(),
             message: entry.raw.clone(),
+            fragment: None,
         }
     }
 }
@@ -501,4 +504,44 @@ pub struct LogHistoryDto {
     pub selection_identity: String,
     pub session: String,
     pub entries: Vec<LogRecordDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigAclDto;
+
+    #[test]
+    fn config_acl_dto_omits_unknown_flags_and_preserves_known_booleans() {
+        let unknown = ConfigAclDto {
+            owner: "alice".to_string(),
+            locked_down: None,
+            public_access: None,
+        };
+        let unknown_json = serde_json::to_value(&unknown).expect("serialize unknown acl");
+        assert_eq!(
+            unknown_json.get("owner").and_then(|v| v.as_str()),
+            Some("alice")
+        );
+        assert!(unknown_json.get("locked_down").is_none());
+        assert!(unknown_json.get("public_access").is_none());
+
+        let known = ConfigAclDto {
+            owner: "alice".to_string(),
+            locked_down: Some(false),
+            public_access: Some(false),
+        };
+        let known_json = serde_json::to_value(&known).expect("serialize known acl");
+        assert_eq!(
+            known_json
+                .get("locked_down")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            known_json
+                .get("public_access")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+    }
 }
