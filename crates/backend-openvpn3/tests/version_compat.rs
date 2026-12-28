@@ -281,6 +281,9 @@ fn parses_help_flags_and_classifies_unsupported_errors() {
 
     let v20_configs = parse_help_flags(V20_HELP_CONFIGS).expect("v20 configs help");
     assert!(!v20_configs.contains("json"));
+    let v20_stats = parse_help_flags(V20_HELP_STATS).expect("v20 stats help");
+    assert!(v20_stats.contains("path"));
+    assert!(!v20_stats.contains("json"));
     let v20_import = parse_help_flags(V20_HELP_IMPORT).expect("v20 import help");
     assert!(!v20_import.contains("tag"));
     let v20_manage = parse_help_flags(V20_HELP_MANAGE_NO_RENAME).expect("v20 manage help");
