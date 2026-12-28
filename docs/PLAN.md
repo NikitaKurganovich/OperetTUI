@@ -119,7 +119,7 @@ source for architecture and rollout order.
    Verified selection-scoped machine actions with colliding IDs through the
    Omarchy contract tests.
 2. **Completed (Step 2):** Added observed OpenVPN 3 Linux capability detection
-   and sanitized `v20`, `v21`, and `v27.2` fixtures (plus a live read-only
+   and sanitized `v20`, `v21`, and `v27.2` upstream-format fixtures (plus a live read-only
    smoke test for `OpenVPN3/Linux v27.2` on Linux), confirmed-flag read-only
    fallbacks with no mutation replay, granular capabilities (`log_history`,
    `import_tags`, `import_ephemeral`), bounded per-session stats concurrency,

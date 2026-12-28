@@ -425,6 +425,40 @@ impl CliBackend {
 
         Ok(stdout)
     }
+
+    async fn run_json_or_text_fallback<T, R, W, PJ, PT>(
+        &self,
+        json_args: &[&str],
+        text_args: &[&str],
+        read_flag: R,
+        write_flag: W,
+        parse_json: PJ,
+        parse_text: PT,
+    ) -> Result<T>
+    where
+        R: FnOnce(&ObservedFeatures) -> Option<bool>,
+        W: FnOnce(&mut ObservedFeatures, bool),
+        PJ: FnOnce(&str) -> Result<T>,
+        PT: FnOnce(&str) -> Result<T>,
+    {
+        if self.read_observed(read_flag) == Some(false) {
+            let stdout = self.run_command(text_args, self.query_timeout).await?;
+            return parse_text(&stdout);
+        }
+
+        match self.run_command(json_args, self.query_timeout).await {
+            Ok(stdout) => {
+                self.write_observed(|obs| write_flag(obs, true));
+                parse_json(&stdout)
+            }
+            Err(err) if is_unsupported_flag_error(&err, "json") => {
+                self.write_observed(|obs| write_flag(obs, false));
+                let stdout = self.run_command(text_args, self.query_timeout).await?;
+                parse_text(&stdout)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -519,7 +553,7 @@ impl VpnBackend for CliBackend {
             }
             if let Some(flags) = &session_stats_flags {
                 obs.session_stats_json = Some(flags.contains("json"));
-                obs.session_stats = Some(flags.contains("path") || flags.contains("session-path"));
+                obs.session_stats = Some(flags.contains("path"));
             }
             if let Some(flags) = &config_import_flags {
                 let has_config = flags.contains("config");
@@ -531,7 +565,7 @@ impl VpnBackend for CliBackend {
                 obs.manage_config = Some(flags.contains("rename"));
             }
             if let Some(flags) = &config_remove_flags {
-                obs.remove_config = Some(flags.contains("path") || flags.contains("config-path"));
+                obs.remove_config = Some(flags.contains("path"));
             }
             if let Some(flags) = &session_manage_flags {
                 obs.pause_resume = Some(flags.contains("pause") && flags.contains("resume"));
@@ -579,30 +613,15 @@ impl VpnBackend for CliBackend {
     }
 
     async fn list_configs(&self) -> Result<Vec<ConfigProfile>> {
-        if self.read_observed(|obs| obs.configs_list_json) == Some(false) {
-            let stdout = self
-                .run_command(&["configs-list"], self.query_timeout)
-                .await?;
-            return parse_configs_text(&stdout);
-        }
-
-        match self
-            .run_command(&["configs-list", "--json"], self.query_timeout)
-            .await
-        {
-            Ok(stdout) => {
-                self.write_observed(|obs| obs.configs_list_json = Some(true));
-                parse_configs_json(&stdout)
-            }
-            Err(err) if is_unsupported_flag_error(&err, "json") => {
-                self.write_observed(|obs| obs.configs_list_json = Some(false));
-                let stdout = self
-                    .run_command(&["configs-list"], self.query_timeout)
-                    .await?;
-                parse_configs_text(&stdout)
-            }
-            Err(err) => Err(err.into()),
-        }
+        self.run_json_or_text_fallback(
+            &["configs-list", "--json"],
+            &["configs-list"],
+            |obs| obs.configs_list_json,
+            |obs, supported| obs.configs_list_json = Some(supported),
+            parse_configs_json,
+            parse_configs_text,
+        )
+        .await
     }
 
     async fn list_sessions(&self) -> Result<Vec<Session>> {
@@ -613,39 +632,17 @@ impl VpnBackend for CliBackend {
     }
 
     async fn session_stats(&self, session_id: &SessionId) -> Result<SessionStats> {
-        if self.read_observed(|obs| obs.session_stats_json) == Some(false) {
-            let stdout = self
-                .run_command(
-                    &["session-stats", "--path", session_id.as_str()],
-                    self.query_timeout,
-                )
-                .await?;
-            return parse_session_stats_text(&stdout);
-        }
-
-        match self
-            .run_command(
-                &["session-stats", "--json", "--path", session_id.as_str()],
-                self.query_timeout,
-            )
-            .await
-        {
-            Ok(stdout) => {
-                self.write_observed(|obs| obs.session_stats_json = Some(true));
-                parse_session_stats_json(&stdout)
-            }
-            Err(err) if is_unsupported_flag_error(&err, "json") => {
-                self.write_observed(|obs| obs.session_stats_json = Some(false));
-                let stdout = self
-                    .run_command(
-                        &["session-stats", "--path", session_id.as_str()],
-                        self.query_timeout,
-                    )
-                    .await?;
-                parse_session_stats_text(&stdout)
-            }
-            Err(err) => Err(err.into()),
-        }
+        let json_args = ["session-stats", "--json", "--path", session_id.as_str()];
+        let text_args = ["session-stats", "--path", session_id.as_str()];
+        self.run_json_or_text_fallback(
+            &json_args,
+            &text_args,
+            |obs| obs.session_stats_json,
+            |obs, supported| obs.session_stats_json = Some(supported),
+            parse_session_stats_json,
+            parse_session_stats_text,
+        )
+        .await
     }
 
     async fn start_session(&self, config_id: &ConfigId) -> Result<ActionOutcome> {
@@ -972,7 +969,7 @@ impl VpnBackend for CliBackend {
     async fn rename_config(&self, config_id: &ConfigId, new_name: &str) -> Result<ActionOutcome> {
         if self.read_observed(|obs| obs.manage_config) == Some(false) {
             return Err(Error::UnsupportedOperation {
-                operation: "config-manage --rename".to_string(),
+                operation: "config-rename".to_string(),
             });
         }
         let trimmed_path = validate_cli_arg("configuration path", config_id.as_str())?;
@@ -994,7 +991,7 @@ impl VpnBackend for CliBackend {
             Err(err) if is_unsupported_flag_error(&err, "rename") => {
                 self.write_observed(|obs| obs.manage_config = Some(false));
                 return Err(Error::UnsupportedOperation {
-                    operation: "config-manage --rename".to_string(),
+                    operation: "config-rename".to_string(),
                 });
             }
             Err(err) => return Err(err.into()),

@@ -144,12 +144,6 @@ pub trait VpnBackend: Send + Sync {
         action: SessionAction,
     ) -> Result<ActionOutcome>;
     async fn stream_logs(&self, session_id: &SessionId, log_level: u8) -> Result<LogStream>;
-    /// Retrieves bounded historical log entries when supported by the backend.
-    async fn log_history(&self, _session_id: &SessionId, _lines: usize) -> Result<Vec<LogEntry>> {
-        Err(crate::error::Error::UnsupportedOperation {
-            operation: "log-history".to_string(),
-        })
-    }
     async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig>;
     async fn remove_config(&self, config_id: &ConfigId) -> Result<ActionOutcome>;
     async fn rename_config(&self, config_id: &ConfigId, new_name: &str) -> Result<ActionOutcome>;

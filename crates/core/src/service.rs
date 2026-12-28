@@ -6,7 +6,7 @@ use futures::StreamExt as _;
 use crate::backend::{LogStream, VpnBackend};
 use crate::domain::{
     ActionOutcome, BackendCapabilities, BackendProbe, ConfigId, ConfigProfile, ImportConfigRequest,
-    ImportedConfig, LogEntry, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
+    ImportedConfig, SelectionIdentity, Session, SessionAction, SessionId, SessionStats,
 };
 use crate::error::{Error, Result};
 
@@ -192,22 +192,6 @@ impl VpnService {
         let id = self.session_id(target).await?;
         let stream = self.backend.stream_logs(&id, level).await?;
         Ok((id, stream))
-    }
-
-    pub async fn log_history_for(
-        &self,
-        target: Target<'_, SessionId>,
-        lines: usize,
-    ) -> Result<(SessionId, Vec<LogEntry>)> {
-        if lines == 0 {
-            return Err(Error::InvalidInput(
-                "log line count must be at least 1".to_string(),
-            ));
-        }
-        require_capability(self.capabilities().log_history, "log-history")?;
-        let id = self.session_id(target).await?;
-        let entries = self.backend.log_history(&id, lines).await?;
-        Ok((id, entries))
     }
 
     async fn fetch_stats_bounded(
@@ -597,14 +581,6 @@ mod tests {
         assert!(matches!(
             futures::executor::block_on(service.stream_logs_for(Target::AliasOrId("Profile0"), 4)),
             Err(Error::UnsupportedOperation { ref operation }) if operation == "logs"
-        ));
-        assert!(matches!(
-            futures::executor::block_on(service.log_history_for(Target::AliasOrId("Profile0"), 10)),
-            Err(Error::UnsupportedOperation { ref operation }) if operation == "log-history"
-        ));
-        assert!(matches!(
-            futures::executor::block_on(service.log_history_for(Target::AliasOrId("Profile0"), 0)),
-            Err(Error::InvalidInput(_))
         ));
 
         assert_eq!(

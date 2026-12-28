@@ -2129,19 +2129,14 @@ esac
     assert_eq!(env.code, "stale_selection");
     assert_eq!(fs::read_to_string(&inv_log).expect("log"), "");
 
-    // logs finite history and --follow --lines rejected without touching backend
-    for args in [
-        vec!["logs", "tun0", "--json"],
-        vec!["logs", "tun0", "--follow", "--lines", "10", "--json"],
-    ] {
-        let out = operettui_cmd(&home_dir, &xdg_dir)
-            .args(&args)
-            .output()
-            .expect("unsupported logs");
-        assert!(!out.status.success());
-        let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("err envelope");
-        assert_eq!(env.code, "unsupported_operation");
-    }
+    // logs finite history rejected without touching backend
+    let out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["logs", "tun0", "--json"])
+        .output()
+        .expect("unsupported logs");
+    assert!(!out.status.success());
+    let env: ErrorEnvelope = serde_json::from_slice(&out.stderr).expect("err envelope");
+    assert_eq!(env.code, "unsupported_operation");
     assert_eq!(fs::read_to_string(&inv_log).expect("log"), "");
 
     // logs --selection stale rejected without touching backend
@@ -2388,6 +2383,14 @@ esac
     assert!(!probe.capabilities.import_tags);
     assert!(!probe.capabilities.log_history);
     assert!(probe.capabilities.manage_config);
+
+    let probe_text_out = operettui_cmd(&home_dir, &xdg_dir)
+        .args(["backend", "show", "--probe"])
+        .output()
+        .expect("probe text");
+    assert!(probe_text_out.status.success());
+    let probe_text = String::from_utf8_lossy(&probe_text_out.stdout);
+    assert!(probe_text.contains("Capabilities:"));
 
     let configs_out = operettui_cmd(&home_dir, &xdg_dir)
         .args(["configs", "--json"])

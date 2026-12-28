@@ -37,6 +37,7 @@ const V20_SESSIONS: &str = include_str!("fixtures/v20/sessions_list.txt");
 const V20_STATS_TEXT: &str = include_str!("fixtures/v20/session_stats.txt");
 const V20_STATS_JSON_ERR: &str = include_str!("fixtures/v20/session_stats_json_err.txt");
 const V20_HELP_CONFIGS: &str = include_str!("fixtures/v20/help_configs_list.txt");
+const V20_HELP_STATS: &str = include_str!("fixtures/v20/help_session_stats.txt");
 const V20_HELP_IMPORT: &str = include_str!("fixtures/v20/help_config_import.txt");
 const V20_HELP_MANAGE_NO_RENAME: &str =
     include_str!("fixtures/v20/help_config_manage_no_rename.txt");
@@ -512,7 +513,7 @@ esac
                 h_configs = V20_HELP_CONFIGS,
                 h_import = V20_HELP_IMPORT,
                 h_manage = V20_HELP_MANAGE_NO_RENAME,
-                h_stats = V27_2_HELP_STATS,
+                h_stats = V20_HELP_STATS,
                 h_remove = V27_2_HELP_REMOVE,
                 h_sess_manage = V27_2_HELP_SESSION_MANAGE,
                 h_log = V27_2_HELP_LOG,
@@ -577,7 +578,7 @@ esac
             .expect_err("rename unsupported");
         assert!(matches!(
             rename_err,
-            Error::UnsupportedOperation { ref operation } if operation == "config-manage --rename"
+            Error::UnsupportedOperation { ref operation } if operation == "config-rename"
         ));
         let mutation_log = fs::read_to_string(&log).expect("read mutation log");
         assert_eq!(
@@ -605,6 +606,21 @@ esac
         assert!(probe.capabilities.import_config);
         assert!(probe.capabilities.session_stats);
         assert!(probe.capabilities.live_logs);
+
+        fs::write(&log, "").expect("clear log");
+        let probed_stats = probed
+            .session_stats(&SessionId::new("ses1"))
+            .await
+            .expect("probed v20 stats");
+        assert_eq!(probed_stats.bytes_in, 102_400);
+        let probed_log = fs::read_to_string(&log).expect("read probed log");
+        assert_eq!(
+            probed_log
+                .lines()
+                .filter(|l| l.starts_with("session-stats --json"))
+                .count(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -739,5 +755,50 @@ exit 8
         let recorded = fs::read_to_string(&log).expect("read log");
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines, vec!["configs-list --json", "configs-list --json"]);
+    }
+
+    #[tokio::test]
+    async fn probe_requires_path_flag_for_session_stats_and_remove_config() {
+        let dir = TempDir::new("probe_path_flag");
+        let script = write_script(
+            dir.path(),
+            "fake_alias_only",
+            r#"#!/bin/sh
+set -eu
+case "${1:-}" in
+  version)
+    echo "OpenVPN3/Linux v20 (openvpn3)"
+    ;;
+  session-stats)
+    if [ "${2:-}" = "--help" ]; then
+      echo "  -h | --help          Print this help information"
+      echo "  --session-path PATH  Session path"
+      exit 0
+    fi
+    exit 2
+    ;;
+  config-remove)
+    if [ "${2:-}" = "--help" ]; then
+      echo "  -h | --help          Print this help information"
+      echo "  --config-path PATH  Config path"
+      exit 0
+    fi
+    exit 2
+    ;;
+  sessions-list)
+    echo "No sessions available"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+        );
+
+        let backend = CliBackend::new(&script);
+        let probe = backend.probe().await;
+        assert!(probe.installed);
+        assert!(!probe.capabilities.session_stats);
+        assert!(!probe.capabilities.remove_config);
     }
 }

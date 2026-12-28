@@ -114,8 +114,8 @@ operettui configs [--json]
 operettui config list|ls [--json]
 operettui sessions [--json]
 operettui stats [<session-path-name-or-device>] [--selection <selection-id> [--id <opaque-id>]] [--json]
-operettui logs <session-path-name-or-device> [--follow|-f] [--lines|-n <N>] [--json]
-operettui logs --selection <selection-id> --id <opaque-id> [--follow|-f] [--lines|-n <N>] [--json]
+operettui logs <session-path-name-or-device> [--follow|-f] [--json]
+operettui logs --selection <selection-id> --id <opaque-id> [--follow|-f] [--json]
 operettui connect <config-name-or-path> [--json]
 operettui connect --selection <selection-id> --id <opaque-id> [--json]
 operettui pause <session-path-name-or-device> [--json]
@@ -153,7 +153,7 @@ operettui update [--check] [--force] [--with-omarchy] [--json]
 - Errors are reported on `stderr` (as `{ "ok": false, "code": "...", "error": "..." }` when `--json` is passed), preserving any records already emitted on `stdout`.
 - Exit statuses: `0` on clean EOF or broken pipe, `1` on startup/mid-stream/capability/stale-selection errors, `130` on `SIGINT` (Ctrl-C), and `143` on `SIGTERM`.
 - Interrupting or closing the pipe terminates the log reader subprocess cleanly without disconnecting the VPN tunnel.
-- Without `--follow` (or with `--lines` / `-n`), `logs` requires the `log_history` capability. OpenVPN 3 Linux does not expose bounded history and returns `unsupported_operation` without invoking the backend.
+- Without `--follow`, `logs` requires bounded log history (`log_history`), which OpenVPN 3 Linux does not expose, and returns `unsupported_operation` without invoking the backend. `--lines` and finite history will be added when an adapter provides bounded history.
 
 #### OpenVPN 3 Linux Version Compatibility
 

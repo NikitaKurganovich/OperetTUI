@@ -72,7 +72,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Stream live logs (`--follow`) or fetch finite history (`--lines`) for a session.
+    /// Stream live logs (--follow) for a session.
     Logs {
         /// Session ID, configuration name, or interface (e.g. `tun0`).
         #[arg(required_unless_present = "id", conflicts_with = "id")]
@@ -91,9 +91,6 @@ pub enum Commands {
         /// Follow live log output until interrupted or the stream ends.
         #[arg(short = 'f', long)]
         follow: bool,
-        /// Number of historical log lines to retrieve (requires backend history support).
-        #[arg(short = 'n', long, value_name = "N", value_parser = parse_positive_lines)]
-        lines: Option<usize>,
         /// Output machine-readable JSON (NDJSON when used with `--follow`).
         #[arg(long)]
         json: bool,
@@ -410,16 +407,6 @@ fn parse_refresh_ms(raw: &str) -> std::result::Result<u64, String> {
         return Err(format!(
             "refresh interval must be at least {MIN_REFRESH_MS} ms (got {value})"
         ));
-    }
-    Ok(value)
-}
-
-fn parse_positive_lines(raw: &str) -> std::result::Result<usize, String> {
-    let value: usize = raw
-        .parse()
-        .map_err(|err| format!("invalid positive integer `{raw}`: {err}"))?;
-    if value == 0 {
-        return Err("line count must be at least 1".to_string());
     }
     Ok(value)
 }
@@ -858,7 +845,7 @@ mod tests {
         );
 
         assert_eq!(
-            Cli::try_parse_from(["operettui", "logs", "tun0", "-f", "-n", "25", "--json"])
+            Cli::try_parse_from(["operettui", "logs", "tun0", "-f", "--json"])
                 .expect("logs follow")
                 .command,
             Some(Commands::Logs {
@@ -866,7 +853,6 @@ mod tests {
                 id: None,
                 selection: None,
                 follow: true,
-                lines: Some(25),
                 json: true
             })
         );
@@ -888,11 +874,10 @@ mod tests {
                 id: Some("ses:1".to_string()),
                 selection: Some("sel:1".to_string()),
                 follow: true,
-                lines: None,
                 json: true
             })
         );
-        assert!(Cli::try_parse_from(["operettui", "logs", "tun0", "--lines", "0"]).is_err());
+        assert!(Cli::try_parse_from(["operettui", "logs", "tun0", "--lines", "10"]).is_err());
         assert!(Cli::try_parse_from(["operettui", "logs", "--id", "ses:1"]).is_err());
         assert!(Cli::try_parse_from(["operettui", "logs", "--selection", "sel:1"]).is_err());
     }

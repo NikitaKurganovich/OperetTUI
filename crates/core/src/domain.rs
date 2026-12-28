@@ -211,21 +211,6 @@ pub enum LogLevel {
     Plain,
 }
 
-impl LogLevel {
-    /// Lowercase machine-readable severity label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Warn => "warn",
-            Self::Status => "status",
-            Self::Info => "info",
-            Self::Debug => "debug",
-            Self::Plain => "plain",
-        }
-    }
-}
-
 /// Parameters for importing a configuration profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportConfigRequest {

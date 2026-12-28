@@ -10,7 +10,9 @@ use operettui_cli::error::{Error as CliError, Result as CliResult};
 use operettui_cli::headless::{
     CancelSignal, FollowExit, LogsFollowRequest, StdoutLogSink, execute_logs_follow,
 };
-use operettui_cli::output::{BackendProbeDto, BackendShowDto, BackendUseOutcome, ErrorEnvelope};
+use operettui_cli::output::{
+    BackendCapabilitiesDto, BackendProbeDto, BackendShowDto, BackendUseOutcome, ErrorEnvelope,
+};
 use operettui_cli::update::{UpdateOptions, execute_update};
 #[cfg(feature = "tui")]
 use operettui_core::service::VpnService;
@@ -105,7 +107,6 @@ async fn main() -> ExitCode {
                     id,
                     selection,
                     follow: true,
-                    lines,
                     json: logs_json,
                 } = vpn_command
                 {
@@ -118,7 +119,6 @@ async fn main() -> ExitCode {
                         target,
                         id,
                         selection,
-                        lines,
                         log_level: cli.runtime.log_level,
                         json: logs_json,
                     };
@@ -247,6 +247,48 @@ async fn execute_backend_command(
     }
 }
 
+fn format_capabilities_text(caps: BackendCapabilitiesDto) -> String {
+    let mut enabled = Vec::new();
+    if caps.pause_resume {
+        enabled.push("pause_resume");
+    }
+    if caps.restart {
+        enabled.push("restart");
+    }
+    if caps.session_stats {
+        enabled.push("session_stats");
+    }
+    if caps.multi_session {
+        enabled.push("multi_session");
+    }
+    if caps.live_logs {
+        enabled.push("live_logs");
+    }
+    if caps.log_history {
+        enabled.push("log_history");
+    }
+    if caps.import_config {
+        enabled.push("import_config");
+    }
+    if caps.import_tags {
+        enabled.push("import_tags");
+    }
+    if caps.import_ephemeral {
+        enabled.push("import_ephemeral");
+    }
+    if caps.remove_config {
+        enabled.push("remove_config");
+    }
+    if caps.manage_config {
+        enabled.push("manage_config");
+    }
+    if enabled.is_empty() {
+        "none".to_string()
+    } else {
+        enabled.join(", ")
+    }
+}
+
 fn format_backend_show_text(dto: &BackendShowDto) -> String {
     let source = if dto.config_exists {
         "exists"
@@ -272,6 +314,10 @@ fn format_backend_show_text(dto: &BackendShowDto) -> String {
         if let Some(err) = &probe.readiness_error {
             lines.push(format!("Readiness error: {err}"));
         }
+        lines.push(format!(
+            "Capabilities: {}",
+            format_capabilities_text(probe.capabilities)
+        ));
     }
     lines.join("\n")
 }
@@ -376,5 +422,52 @@ async fn run_interactive(
             eprintln!("operettui error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use operettui_core::domain::BackendCapabilities;
+
+    fn sample_dto(capabilities: BackendCapabilities) -> BackendShowDto {
+        BackendShowDto {
+            config_path: "/etc/operettui/config.toml".to_string(),
+            config_exists: true,
+            schema_version: 1,
+            kind: "openvpn3-linux".to_string(),
+            executable: "openvpn3".to_string(),
+            resolved_executable: "/usr/bin/openvpn3".to_string(),
+            selection_identity: "v1:test".to_string(),
+            probe: Some(BackendProbeDto {
+                backend: "openvpn3-linux".to_string(),
+                selection_identity: "v1:test".to_string(),
+                installed: true,
+                client_identity: Some("OpenVPN3/Linux v27.2".to_string()),
+                service_context: None,
+                runtime_ready: true,
+                readiness_error: None,
+                capabilities: BackendCapabilitiesDto::from(capabilities),
+            }),
+        }
+    }
+
+    #[test]
+    fn format_backend_show_text_includes_populated_capabilities() {
+        let dto = sample_dto(BackendCapabilities {
+            pause_resume: true,
+            live_logs: true,
+            manage_config: true,
+            ..BackendCapabilities::none()
+        });
+        let text = format_backend_show_text(&dto);
+        assert!(text.contains("Capabilities: pause_resume, live_logs, manage_config"));
+    }
+
+    #[test]
+    fn format_backend_show_text_includes_none_when_no_capabilities() {
+        let dto = sample_dto(BackendCapabilities::none());
+        let text = format_backend_show_text(&dto);
+        assert!(text.contains("Capabilities: none"));
     }
 }

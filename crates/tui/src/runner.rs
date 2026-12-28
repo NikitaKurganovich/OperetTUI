@@ -881,6 +881,7 @@ mod tests {
     async fn probe_capabilities_updates_app_before_tagged_import() {
         struct ProbingBackend;
 
+        #[async_trait::async_trait]
         impl VpnBackend for ProbingBackend {
             fn backend_name(&self) -> &'static str {
                 "probing"
@@ -890,202 +891,71 @@ mod tests {
                 BackendCapabilities::permissive()
             }
 
-            fn probe<'life0, 'async_trait>(
-                &'life0 self,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = operettui_core::domain::BackendProbe>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                Self: 'async_trait,
-            {
+            async fn probe(&self) -> operettui_core::domain::BackendProbe {
                 let selection_identity = self.selection_identity();
-                Box::pin(async move {
-                    operettui_core::domain::BackendProbe {
-                        backend: "probing",
-                        selection_identity,
-                        installed: true,
-                        client_identity: Some("legacy".to_string()),
-                        service_context: None,
-                        runtime_ready: true,
-                        readiness_error: None,
-                        capabilities: BackendCapabilities {
-                            import_tags: false,
-                            ..BackendCapabilities::permissive()
-                        },
-                    }
-                })
+                operettui_core::domain::BackendProbe {
+                    backend: "probing",
+                    selection_identity,
+                    installed: true,
+                    client_identity: Some("legacy".to_string()),
+                    service_context: None,
+                    runtime_ready: true,
+                    readiness_error: None,
+                    capabilities: BackendCapabilities {
+                        import_tags: false,
+                        ..BackendCapabilities::permissive()
+                    },
+                }
             }
 
-            fn version<'life0, 'async_trait>(
-                &'life0 self,
-            ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<String>> + Send + 'async_trait>>
-            where
-                'life0: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async { Ok("legacy".to_string()) })
+            async fn version(&self) -> CoreResult<String> {
+                Ok("legacy".to_string())
             }
 
-            fn list_configs<'life0, 'async_trait>(
-                &'life0 self,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<Vec<ConfigProfile>>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async { Ok(Vec::new()) })
+            async fn list_configs(&self) -> CoreResult<Vec<ConfigProfile>> {
+                Ok(Vec::new())
             }
 
-            fn list_sessions<'life0, 'async_trait>(
-                &'life0 self,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<Vec<Session>>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async { Ok(Vec::new()) })
+            async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
+                Ok(Vec::new())
             }
 
-            fn session_stats<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 SessionId,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<SessionStats>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async { Ok(SessionStats::default()) })
+            async fn session_stats(&self, _id: &SessionId) -> CoreResult<SessionStats> {
+                Ok(SessionStats::default())
             }
 
-            fn start_session<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 ConfigId,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<ActionOutcome>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
+            async fn start_session(&self, _id: &ConfigId) -> CoreResult<ActionOutcome> {
                 unreachable!()
             }
 
-            fn manage_session<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 SessionId,
+            async fn manage_session(
+                &self,
+                _id: &SessionId,
                 _action: SessionAction,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<ActionOutcome>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
+            ) -> CoreResult<ActionOutcome> {
                 unreachable!()
             }
 
-            fn stream_logs<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 SessionId,
-                _level: u8,
-            ) -> Pin<
-                Box<dyn std::future::Future<Output = CoreResult<LogStream>> + Send + 'async_trait>,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
-                Box::pin(async { Ok(LogStream::new(futures::stream::empty())) })
+            async fn stream_logs(&self, _id: &SessionId, _level: u8) -> CoreResult<LogStream> {
+                Ok(LogStream::new(futures::stream::empty()))
             }
 
-            fn import_config<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _req: &'life1 ImportConfigRequest,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<ImportedConfig>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
+            async fn import_config(
+                &self,
+                _req: &ImportConfigRequest,
+            ) -> CoreResult<ImportedConfig> {
                 unreachable!("import must be blocked by probed capability")
             }
 
-            fn remove_config<'life0, 'life1, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 ConfigId,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<ActionOutcome>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                Self: 'async_trait,
-            {
+            async fn remove_config(&self, _id: &ConfigId) -> CoreResult<ActionOutcome> {
                 unreachable!()
             }
 
-            fn rename_config<'life0, 'life1, 'life2, 'async_trait>(
-                &'life0 self,
-                _id: &'life1 ConfigId,
-                _new_name: &'life2 str,
-            ) -> Pin<
-                Box<
-                    dyn std::future::Future<Output = CoreResult<ActionOutcome>>
-                        + Send
-                        + 'async_trait,
-                >,
-            >
-            where
-                'life0: 'async_trait,
-                'life1: 'async_trait,
-                'life2: 'async_trait,
-                Self: 'async_trait,
-            {
+            async fn rename_config(
+                &self,
+                _id: &ConfigId,
+                _new_name: &str,
+            ) -> CoreResult<ActionOutcome> {
                 unreachable!()
             }
         }
@@ -1161,6 +1031,7 @@ mod tests {
         b_started: tokio::sync::mpsc::UnboundedSender<()>,
     }
 
+    #[async_trait::async_trait]
     impl VpnBackend for ShutdownHookBackend {
         fn backend_name(&self) -> &'static str {
             "shutdown-hook"
@@ -1170,97 +1041,35 @@ mod tests {
             BackendCapabilities::permissive()
         }
 
-        fn version<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<String>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok("v1".to_string()) })
+        async fn version(&self) -> CoreResult<String> {
+            Ok("v1".to_string())
         }
 
-        fn list_configs<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<
-            Box<
-                dyn std::future::Future<Output = CoreResult<Vec<ConfigProfile>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(Vec::new()) })
+        async fn list_configs(&self) -> CoreResult<Vec<ConfigProfile>> {
+            Ok(Vec::new())
         }
 
-        fn list_sessions<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<Vec<Session>>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(Vec::new()) })
+        async fn list_sessions(&self) -> CoreResult<Vec<Session>> {
+            Ok(Vec::new())
         }
 
-        fn session_stats<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _id: &'life1 SessionId,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<SessionStats>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async { Ok(SessionStats::default()) })
+        async fn session_stats(&self, _id: &SessionId) -> CoreResult<SessionStats> {
+            Ok(SessionStats::default())
         }
 
-        fn start_session<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _id: &'life1 ConfigId,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn start_session(&self, _id: &ConfigId) -> CoreResult<ActionOutcome> {
             unreachable!()
         }
 
-        fn manage_session<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _id: &'life1 SessionId,
+        async fn manage_session(
+            &self,
+            _id: &SessionId,
             _action: SessionAction,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        ) -> CoreResult<ActionOutcome> {
             unreachable!()
         }
 
-        fn stream_logs<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            session_id: &'life1 SessionId,
-            _level: u8,
-        ) -> Pin<Box<dyn std::future::Future<Output = CoreResult<LogStream>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn stream_logs(&self, session_id: &SessionId, _level: u8) -> CoreResult<LogStream> {
             let is_a = session_id.as_str() == "/ses/a";
             let flag = if is_a {
                 Arc::clone(&self.a_done)
@@ -1272,59 +1081,29 @@ mod tests {
             } else {
                 self.b_started.clone()
             };
-            Box::pin(async move {
-                let _ = started.send(());
-                Ok(LogStream::with_shutdown(
-                    futures::stream::pending(),
-                    || async move {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        flag.store(true, Ordering::SeqCst);
-                    },
-                ))
-            })
+            let _ = started.send(());
+            Ok(LogStream::with_shutdown(
+                futures::stream::pending(),
+                || async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    flag.store(true, Ordering::SeqCst);
+                },
+            ))
         }
 
-        fn import_config<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _req: &'life1 ImportConfigRequest,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<ImportedConfig>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn import_config(&self, _req: &ImportConfigRequest) -> CoreResult<ImportedConfig> {
             unreachable!()
         }
 
-        fn remove_config<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _id: &'life1 ConfigId,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn remove_config(&self, _id: &ConfigId) -> CoreResult<ActionOutcome> {
             unreachable!()
         }
 
-        fn rename_config<'life0, 'life1, 'life2, 'async_trait>(
-            &'life0 self,
-            _id: &'life1 ConfigId,
-            _new_name: &'life2 str,
-        ) -> Pin<
-            Box<dyn std::future::Future<Output = CoreResult<ActionOutcome>> + Send + 'async_trait>,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            'life2: 'async_trait,
-            Self: 'async_trait,
-        {
+        async fn rename_config(
+            &self,
+            _id: &ConfigId,
+            _new_name: &str,
+        ) -> CoreResult<ActionOutcome> {
             unreachable!()
         }
     }

@@ -462,7 +462,16 @@ impl From<LogLevel> for LogLevelDto {
     }
 }
 
-/// Single log record emitted as NDJSON by `operettui logs --follow --json` or in [`LogHistoryDto`].
+/// Fragment position for an oversized live NDJSON log record split to fit an atomic pipe write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFragmentDto {
+    First,
+    Middle,
+    Last,
+}
+
+/// Single log record emitted as NDJSON by `operettui logs --follow --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRecordDto {
     #[serde(rename = "type")]
@@ -473,7 +482,7 @@ pub struct LogRecordDto {
     pub level: LogLevelDto,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub fragment: Option<String>,
+    pub fragment: Option<LogFragmentDto>,
 }
 
 impl LogRecordDto {
@@ -495,15 +504,6 @@ impl LogRecordDto {
             fragment: None,
         }
     }
-}
-
-/// Finite log history response emitted by `operettui logs --json` when supported by a backend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogHistoryDto {
-    pub backend: String,
-    pub selection_identity: String,
-    pub session: String,
-    pub entries: Vec<LogRecordDto>,
 }
 
 #[cfg(test)]
