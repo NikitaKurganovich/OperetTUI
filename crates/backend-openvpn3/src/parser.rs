@@ -1732,7 +1732,10 @@ NormalProfile                                               bob";
             extract_session_lookup_names("Old  (Current name: New  (Current name: EU))"),
             vec!["New  (Current name: EU)", "Old"]
         );
-        assert!(extract_session_lookup_names("OldName (Current name: NewName)").is_empty());
+        assert_eq!(
+            extract_session_lookup_names("OldName (Current name: NewName)"),
+            Vec::<String>::new()
+        );
         assert_eq!(
             extract_session_lookup_names("Office (EU)"),
             Vec::<String>::new()

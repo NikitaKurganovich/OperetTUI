@@ -2748,7 +2748,7 @@ mod tests {
 
         let drained = reader_handle.join().expect("reader thread joined");
         let text = String::from_utf8(drained).expect("valid utf8");
-        assert!(!text.is_empty());
+        assert_ne!(text, "");
         assert!(text.ends_with('\n'));
         for line in text.lines() {
             let _dto: LogRecordDto = serde_json::from_str(line).expect("complete valid NDJSON");
