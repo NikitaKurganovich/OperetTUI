@@ -187,12 +187,29 @@ fn watch_pipe_hangup(
     closed_tx: &tokio::sync::watch::Sender<bool>,
 ) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    let timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 25_000_000,
-    };
+    // On Linux, `poll` reports `POLLERR` on a closed pipe even with `events = 0`, so we can
+    // block in `poll` directly. On macOS/BSD (XNU implements `poll` over `kqueue`), passing
+    // `events = 0` registers no filter and never observes write-end `POLLHUP`; polling with
+    // `POLLOUT` and zero timeout triggers `EVFILT_WRITE` / `EV_EOF` -> `POLLHUP`.
+    #[cfg(target_os = "linux")]
+    let (flags, timeout) = (
+        PollFlags::empty(),
+        Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        },
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (flags, timeout) = (
+        PollFlags::OUT,
+        Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+    );
+
     while !stop.load(Ordering::Acquire) {
-        let mut fds = [PollFd::new(pipe_fd, PollFlags::empty())];
+        let mut fds = [PollFd::new(pipe_fd, flags)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(n) if n > 0 => {
                 let revents = fds[0].revents();
@@ -207,6 +224,8 @@ fn watch_pipe_hangup(
                 return;
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 

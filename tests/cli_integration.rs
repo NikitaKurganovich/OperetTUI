@@ -94,7 +94,11 @@ fn configure_fake(home: &Path, xdg: &Path, script: &Path) -> BackendUseOutcome {
     serde_json::from_slice(&out.stdout).expect("parse BackendUseOutcome")
 }
 
-fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> std::process::ExitStatus {
+fn wait_for_exit(
+    label: &str,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::process::ExitStatus {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(st) = child.try_wait().expect("try_wait") {
@@ -102,7 +106,7 @@ fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> std::pro
         }
         assert!(
             Instant::now() < deadline,
-            "process did not exit within {timeout:?}"
+            "{label}: process did not exit within {timeout:?}"
         );
         thread::sleep(Duration::from_millis(15));
     }
@@ -448,9 +452,9 @@ case "${{1:-}}" in
   log)
     sp=""
     trap 'if [ -n "$sp" ]; then kill "$sp" 2>/dev/null || true; fi; echo ok > "{marker}"; exit 0' TERM
-    printf '2026-12-05 [STATUS] Connected\n'
     sleep 30 &
     sp=$!
+    printf '2026-12-05 [STATUS] Connected\n'
     wait "$sp" ;;
   *) exit 1 ;;
 esac
@@ -817,9 +821,9 @@ case "${{1:-}}" in
       graceful)
         sp=""
         trap 'if [ -n "$sp" ]; then kill "$sp" 2>/dev/null || true; fi; echo ok > "{marker}"; exit 0' TERM
-        printf '%s\n' "$$"
         sleep 30 &
         sp=$!
+        printf '%s\n' "$$"
         wait "$sp" ;;
       quiet) printf '%s\n' "$$"; exec sleep 30 ;;
       *) exit 2 ;;
@@ -883,7 +887,7 @@ esac
         .status()
         .unwrap();
     assert_eq!(
-        wait_for_exit(&mut flood, Duration::from_secs(5)).code(),
+        wait_for_exit("flood", &mut flood, Duration::from_secs(5)).code(),
         Some(143)
     );
     assert!(wait_for_pid_gone(fpid, Duration::from_secs(5)));
@@ -910,7 +914,7 @@ esac
         .status()
         .unwrap();
     assert_eq!(
-        wait_for_exit(&mut startup, Duration::from_secs(5)).code(),
+        wait_for_exit("startup", &mut startup, Duration::from_secs(5)).code(),
         Some(143)
     );
 
@@ -943,7 +947,7 @@ esac
         .status()
         .unwrap();
     assert_eq!(
-        wait_for_exit(&mut graceful, Duration::from_secs(5)).code(),
+        wait_for_exit("graceful", &mut graceful, Duration::from_secs(5)).code(),
         Some(143)
     );
     assert!(marker.exists());
@@ -975,7 +979,7 @@ esac
         .unwrap();
     drop(qr);
     assert_eq!(
-        wait_for_exit(&mut quiet, Duration::from_secs(5)).code(),
+        wait_for_exit("quiet", &mut quiet, Duration::from_secs(5)).code(),
         Some(0)
     );
     let mut qerr = String::new();
