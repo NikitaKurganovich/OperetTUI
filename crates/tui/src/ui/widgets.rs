@@ -313,7 +313,12 @@ fn render_sessions_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 ),
             ];
             if let Some(dev) = &session.device {
-                line1.push(Span::styled(format!(" ({dev})"), theme::ACCENT));
+                let label = if session.dco == Some(true) {
+                    format!(" ({dev} DCO)")
+                } else {
+                    format!(" ({dev})")
+                };
+                line1.push(Span::styled(label, theme::ACCENT));
             }
 
             let endpoint = session.connected_to.as_deref().unwrap_or("pending");
@@ -368,7 +373,11 @@ fn render_details_pane(frame: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(kv_line(
             "Device",
             Span::styled(
-                session.device.as_deref().unwrap_or("-").to_string(),
+                match (session.device.as_deref(), session.dco) {
+                    (Some(dev), Some(true)) => format!("{dev} (DCO)"),
+                    (Some(dev), _) => dev.to_string(),
+                    (None, _) => "-".to_string(),
+                },
                 theme::ACCENT,
             ),
         ));

@@ -823,6 +823,26 @@ impl App {
                 }
                 Vec::new()
             }
+            BackendEvent::CapabilitiesLoaded(capabilities) => {
+                self.capabilities = capabilities;
+                if !capabilities.live_logs && self.active_log_session.is_some() {
+                    self.active_log_session = None;
+                    self.logs.clear();
+                    self.log_scroll = 0;
+                    self.log_follow = true;
+                    vec![BackendCommand::AttachLogs { session_id: None }]
+                } else if capabilities.live_logs
+                    && self.active_log_session.is_none()
+                    && let Some(id) = self.selected_session_id.clone()
+                {
+                    self.active_log_session = Some(id.clone());
+                    vec![BackendCommand::AttachLogs {
+                        session_id: Some(id),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             BackendEvent::SnapshotLoaded {
                 configs,
                 sessions,
@@ -950,6 +970,26 @@ impl App {
             }
             KeyCode::Enter => match modal.validate_and_build(self.import_paths.as_ref()) {
                 Ok(request) => {
+                    if !self.capabilities.import_ephemeral && !request.persistent {
+                        modal.validation_error = Some(
+                            "operation `config-import --ephemeral` is not supported by this backend"
+                                .to_string(),
+                        );
+                        modal.completion_hint = None;
+                        self.import_modal = Some(modal.clone());
+                        return Vec::new();
+                    }
+                    if !self.capabilities.import_tags
+                        && request.tags.iter().any(|tag| !tag.trim().is_empty())
+                    {
+                        modal.validation_error = Some(
+                            "operation `config-import --tag` is not supported by this backend"
+                                .to_string(),
+                        );
+                        modal.completion_hint = None;
+                        self.import_modal = Some(modal.clone());
+                        return Vec::new();
+                    }
                     let label = request
                         .name
                         .clone()
@@ -1577,10 +1617,12 @@ mod tests {
         Session {
             id: SessionId::new(path),
             config_name: name.to_string(),
+            lookup_names: Vec::new(),
             created: None,
             pid: None,
             owner: None,
             device: Some("tun0".to_string()),
+            dco: None,
             connected_to: None,
             status: status.to_string(),
             status_kind: if status.contains("paused") {
@@ -2226,5 +2268,103 @@ mod tests {
             Vec::<BackendCommand>::new()
         );
         assert!(app2.should_quit());
+    }
+
+    #[test]
+    fn import_modal_rejects_unsupported_tags_and_ephemeral() {
+        #[derive(Debug)]
+        struct AllowAllImportPaths;
+        impl ImportPathPort for AllowAllImportPaths {
+            fn home_dir(&self) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn resolve_path(&self, path: &Path) -> std::path::PathBuf {
+                path.to_path_buf()
+            }
+            fn validate_import_file(&self, _path: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn complete_path(&self, _input: &str) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn path_is_dir(&self, _path: &Path) -> bool {
+                false
+            }
+        }
+
+        let mut app = App::with_import_paths(Arc::new(AllowAllImportPaths));
+        app.set_capabilities(BackendCapabilities {
+            import_tags: false,
+            import_ephemeral: false,
+            ..BackendCapabilities::permissive()
+        });
+        let mut modal = ImportModal::new();
+        modal.file_path = "/tmp/office.ovpn".to_string();
+        modal.persistent = false;
+        app.set_import_modal(Some(modal));
+        let cmds = app.handle_key(press(KeyCode::Enter));
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
+        assert!(
+            app.import_modal()
+                .and_then(|m| m.validation_error.as_deref())
+                .is_some_and(|e| e.contains("--ephemeral"))
+        );
+
+        let mut modal2 = ImportModal::new();
+        modal2.file_path = "/tmp/office.ovpn".to_string();
+        modal2.tags = "corp".to_string();
+        app.set_import_modal(Some(modal2));
+        let cmds = app.handle_key(press(KeyCode::Enter));
+        assert_eq!(cmds, Vec::<BackendCommand>::new());
+        assert!(
+            app.import_modal()
+                .and_then(|m| m.validation_error.as_deref())
+                .is_some_and(|e| e.contains("--tag"))
+        );
+    }
+
+    #[test]
+    fn capabilities_loaded_updates_app_and_detaches_logs_when_disabled() {
+        let now = Instant::now();
+        let mut app = App::new();
+        app.apply_backend_event(
+            BackendEvent::SnapshotLoaded {
+                configs: Ok(Vec::new()),
+                sessions: Ok(vec![sample_session("/ses/1", "Alpha", "connected")]),
+                stats: None,
+            },
+            now,
+        );
+        assert_eq!(
+            app.active_log_session().map(SessionId::as_str),
+            Some("/ses/1")
+        );
+
+        let cmds = app.apply_backend_event(
+            BackendEvent::CapabilitiesLoaded(BackendCapabilities {
+                live_logs: false,
+                import_tags: false,
+                ..BackendCapabilities::permissive()
+            }),
+            now,
+        );
+        assert_eq!(cmds, vec![BackendCommand::AttachLogs { session_id: None }]);
+        assert!(!app.capabilities().import_tags);
+        assert!(app.active_log_session().is_none());
+
+        let cmds = app.apply_backend_event(
+            BackendEvent::CapabilitiesLoaded(BackendCapabilities::permissive()),
+            now,
+        );
+        assert_eq!(
+            cmds,
+            vec![BackendCommand::AttachLogs {
+                session_id: Some(SessionId::new("/ses/1"))
+            }]
+        );
+        assert_eq!(
+            app.active_log_session().map(SessionId::as_str),
+            Some("/ses/1")
+        );
     }
 }

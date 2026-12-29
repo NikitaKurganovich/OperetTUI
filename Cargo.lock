@@ -965,6 +965,7 @@ dependencies = [
  "async-trait",
  "futures",
  "operettui-core",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -978,7 +979,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "futures",
+ "mio",
  "operettui-core",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -998,6 +1002,7 @@ dependencies = [
 name = "operettui-tui"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "crossterm",
  "futures",
  "operettui-core",

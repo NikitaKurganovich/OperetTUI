@@ -18,18 +18,18 @@ use serde_json::value::RawValue;
 use operettui_core::service::StatusSnapshot as VpnStatus;
 
 use operettui_core::domain::{
-    BackendCapabilities, BackendProbe, ConfigAcl, ConfigProfile, Session, SessionStats,
-    SessionStatusKind,
+    BackendCapabilities, BackendProbe, ConfigAcl, ConfigProfile, LogEntry, LogLevel, Session,
+    SessionStats, SessionStatusKind,
 };
 
 /// ACL metadata as exposed in `status --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigAclDto {
     pub owner: String,
-    #[serde(default)]
-    pub locked_down: bool,
-    #[serde(default)]
-    pub public_access: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_down: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_access: Option<bool>,
 }
 
 impl From<&ConfigAcl> for ConfigAclDto {
@@ -87,6 +87,8 @@ pub struct SessionDto {
     pub pid: Option<u32>,
     pub owner: Option<String>,
     pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dco: Option<bool>,
     pub connected_to: Option<String>,
     pub status: String,
     pub status_kind: SessionStatusKindDto,
@@ -127,6 +129,7 @@ impl From<&Session> for SessionDto {
             pid: s.pid,
             owner: s.owner.clone(),
             device: s.device.clone(),
+            dco: s.dco,
             connected_to: s.connected_to.clone(),
             status: s.status.clone(),
             status_kind: s.status_kind.into(),
@@ -218,7 +221,13 @@ pub struct BackendCapabilitiesDto {
     pub session_stats: bool,
     pub multi_session: bool,
     pub live_logs: bool,
+    #[serde(default)]
+    pub log_history: bool,
     pub import_config: bool,
+    #[serde(default)]
+    pub import_tags: bool,
+    #[serde(default)]
+    pub import_ephemeral: bool,
     pub remove_config: bool,
     pub manage_config: bool,
 }
@@ -231,7 +240,10 @@ impl From<BackendCapabilities> for BackendCapabilitiesDto {
             session_stats: c.session_stats,
             multi_session: c.multi_session,
             live_logs: c.live_logs,
+            log_history: c.log_history,
             import_config: c.import_config,
+            import_tags: c.import_tags,
+            import_ephemeral: c.import_ephemeral,
             remove_config: c.remove_config,
             manage_config: c.manage_config,
         }
@@ -396,4 +408,140 @@ pub struct BackendUseOutcome {
     pub executable: String,
     pub resolved_executable: String,
     pub selection_identity: String,
+}
+
+/// Finite configuration profile listing emitted by `operettui configs --json` and `config list --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigsListDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub configs: Vec<ConfigProfileDto>,
+}
+
+/// Finite session listing emitted by `operettui sessions --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsListDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub connected_count: usize,
+    pub paused_count: usize,
+    pub sessions: Vec<SessionDto>,
+}
+
+/// Finite session statistics report emitted by `operettui stats --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsReportDto {
+    pub backend: String,
+    pub selection_identity: String,
+    pub stats: BTreeMap<String, SessionStatsDto>,
+    pub errors: BTreeMap<String, String>,
+}
+
+/// Machine-readable log severity emitted in `logs` JSON and NDJSON records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevelDto {
+    Error,
+    Warn,
+    Status,
+    Info,
+    Debug,
+    Plain,
+}
+
+impl From<LogLevel> for LogLevelDto {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Status => Self::Status,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+            LogLevel::Plain => Self::Plain,
+        }
+    }
+}
+
+/// Fragment position for an oversized live NDJSON log record split to fit an atomic pipe write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFragmentDto {
+    First,
+    Middle,
+    Last,
+}
+
+/// Single log record emitted as NDJSON by `operettui logs --follow --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRecordDto {
+    #[serde(rename = "type")]
+    pub record_type: String,
+    pub backend: String,
+    pub selection_identity: String,
+    pub session: String,
+    pub level: LogLevelDto,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fragment: Option<LogFragmentDto>,
+}
+
+impl LogRecordDto {
+    /// Builds a `"type": "log"` record from a core [`LogEntry`].
+    #[must_use]
+    pub fn log(
+        backend: impl Into<String>,
+        selection_identity: impl Into<String>,
+        session: impl Into<String>,
+        entry: &LogEntry,
+    ) -> Self {
+        Self {
+            record_type: "log".to_string(),
+            backend: backend.into(),
+            selection_identity: selection_identity.into(),
+            session: session.into(),
+            level: entry.level.into(),
+            message: entry.raw.clone(),
+            fragment: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigAclDto;
+
+    #[test]
+    fn config_acl_dto_omits_unknown_flags_and_preserves_known_booleans() {
+        let unknown = ConfigAclDto {
+            owner: "alice".to_string(),
+            locked_down: None,
+            public_access: None,
+        };
+        let unknown_json = serde_json::to_value(&unknown).expect("serialize unknown acl");
+        assert_eq!(
+            unknown_json.get("owner").and_then(|v| v.as_str()),
+            Some("alice")
+        );
+        assert!(unknown_json.get("locked_down").is_none());
+        assert!(unknown_json.get("public_access").is_none());
+
+        let known = ConfigAclDto {
+            owner: "alice".to_string(),
+            locked_down: Some(false),
+            public_access: Some(false),
+        };
+        let known_json = serde_json::to_value(&known).expect("serialize known acl");
+        assert_eq!(
+            known_json
+                .get("locked_down")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            known_json
+                .get("public_access")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+    }
 }

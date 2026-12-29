@@ -15,9 +15,9 @@ use operettui_core::domain::{ConfigAcl, SessionStats};
 pub(crate) struct RawConfigAcl {
     owner: String,
     #[serde(default)]
-    locked_down: bool,
+    locked_down: Option<bool>,
     #[serde(default)]
-    public_access: bool,
+    public_access: Option<bool>,
 }
 
 impl From<RawConfigAcl> for ConfigAcl {

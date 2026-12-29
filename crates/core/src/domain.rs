@@ -67,8 +67,8 @@ backend_id!(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigAcl {
     pub owner: String,
-    pub locked_down: bool,
-    pub public_access: bool,
+    pub locked_down: Option<bool>,
+    pub public_access: Option<bool>,
 }
 
 /// A configuration profile known to the backend.
@@ -121,13 +121,41 @@ impl SessionStatusKind {
 pub struct Session {
     pub id: SessionId,
     pub config_name: String,
+    pub lookup_names: Vec<String>,
     pub created: Option<String>,
     pub pid: Option<u32>,
     pub owner: Option<String>,
     pub device: Option<String>,
+    pub dco: Option<bool>,
     pub connected_to: Option<String>,
     pub status: String,
     pub status_kind: SessionStatusKind,
+}
+
+impl Session {
+    /// Returns `true` when `target` matches this session's display name,
+    /// undecorated lookup alias, or tunnel device exactly.
+    #[must_use]
+    pub fn matches_alias_exact(&self, target: &str) -> bool {
+        self.config_name == target
+            || self.lookup_names.iter().any(|name| name == target)
+            || self.device.as_deref() == Some(target)
+    }
+
+    /// Returns `true` when `target` matches this session's display name,
+    /// undecorated lookup alias, or tunnel device ignoring ASCII case.
+    #[must_use]
+    pub fn matches_alias_ignore_ascii_case(&self, target: &str) -> bool {
+        self.config_name.eq_ignore_ascii_case(target)
+            || self
+                .lookup_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(target))
+            || self
+                .device
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(target))
+    }
 }
 
 /// Per-session traffic and health statistics.
@@ -218,7 +246,13 @@ pub struct BackendCapabilities {
     pub session_stats: bool,
     pub multi_session: bool,
     pub live_logs: bool,
+    /// Retrievable bounded log history, distinct from [`Self::live_logs`].
+    pub log_history: bool,
     pub import_config: bool,
+    /// Optional tag support during profile import.
+    pub import_tags: bool,
+    /// Optional non-persistent (ephemeral) profile import support.
+    pub import_ephemeral: bool,
     pub remove_config: bool,
     pub manage_config: bool,
 }
@@ -243,9 +277,30 @@ impl BackendCapabilities {
             session_stats: true,
             multi_session: true,
             live_logs: true,
+            log_history: true,
             import_config: true,
+            import_tags: true,
+            import_ephemeral: true,
             remove_config: true,
             manage_config: true,
+        }
+    }
+
+    /// No optional capabilities supported.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            pause_resume: false,
+            restart: false,
+            session_stats: false,
+            multi_session: false,
+            live_logs: false,
+            log_history: false,
+            import_config: false,
+            import_tags: false,
+            import_ephemeral: false,
+            remove_config: false,
+            manage_config: false,
         }
     }
 }

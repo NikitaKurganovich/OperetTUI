@@ -1,19 +1,31 @@
+use std::collections::BTreeMap;
+
 use crate::cli::{Commands, ConfigCommands};
 use crate::error::{Error, Result};
-use crate::output::{CommandOutcome, StatusSnapshot as StatusSnapshotDto};
+#[cfg(unix)]
+pub use crate::live_logs::{ATOMIC_PIPE_RECORD_BYTES, UnixPipeSink};
+pub use crate::live_logs::{
+    BackgroundLogWriter, CancelSignal, FollowExit, LogOutputSink, LogsFollowRequest, StdoutLogSink,
+    SyncLogSink, execute_logs_follow,
+};
+use crate::output::{
+    CommandOutcome, ConfigProfileDto, ConfigsListDto, SessionDto, SessionStatsDto, SessionsListDto,
+    StatsReportDto, StatusSnapshot as StatusSnapshotDto,
+};
 use crate::update::UpdateOptions;
 use operettui_core::domain::{
-    ConfigId, ImportConfigRequest, SelectionIdentity, SessionAction, SessionId,
+    ConfigId, ImportConfigRequest, SelectionIdentity, SessionAction, SessionId, SessionStatusKind,
 };
+use operettui_core::error::Error as CoreError;
 use operettui_core::service::{StatusSnapshot, Target, VpnService};
 
-enum ResolvedTarget<Id> {
+pub(crate) enum ResolvedTarget<Id> {
     Id(Id),
     AliasOrId(String),
 }
 
 impl<Id> ResolvedTarget<Id> {
-    fn as_target(&self) -> Target<'_, Id> {
+    pub(crate) fn as_target(&self) -> Target<'_, Id> {
         match self {
             Self::Id(id) => Target::Id(id),
             Self::AliasOrId(raw) => Target::AliasOrId(raw),
@@ -21,7 +33,17 @@ impl<Id> ResolvedTarget<Id> {
     }
 }
 
-fn resolve_action_target<Id: From<String>>(
+pub(crate) fn verify_selection_arg(vpn: &VpnService, raw_selection: &str) -> Result<()> {
+    if raw_selection.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "selection identity must not be empty".to_string(),
+        ));
+    }
+    vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+    Ok(())
+}
+
+pub(crate) fn resolve_action_target<Id: From<String>>(
     vpn: &VpnService,
     target: Option<&str>,
     id: Option<&str>,
@@ -29,17 +51,12 @@ fn resolve_action_target<Id: From<String>>(
 ) -> Result<ResolvedTarget<Id>> {
     match (target, id, selection) {
         (_, Some(raw_id), Some(raw_selection)) => {
-            if raw_selection.trim().is_empty() {
-                return Err(Error::InvalidInput(
-                    "selection identity must not be empty".to_string(),
-                ));
-            }
             if raw_id.trim().is_empty() {
                 return Err(Error::InvalidInput(
                     "target ID must not be empty".to_string(),
                 ));
             }
-            vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+            verify_selection_arg(vpn, raw_selection)?;
             Ok(ResolvedTarget::Id(Id::from(raw_id.to_string())))
         }
         (_, Some(_), None) => Err(Error::InvalidInput("--id requires --selection".to_string())),
@@ -61,6 +78,41 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
             } else {
                 Ok(format_status_text(&snapshot))
             }
+        }
+        Commands::Configs { json } => execute_list_configs(vpn, json).await,
+        Commands::Sessions { json } => execute_list_sessions(vpn, json).await,
+        Commands::Stats {
+            target,
+            id,
+            selection,
+            json,
+        } => {
+            execute_stats(
+                vpn,
+                target.as_deref(),
+                id.as_deref(),
+                selection.as_deref(),
+                json,
+            )
+            .await
+        }
+        Commands::Logs {
+            target,
+            id,
+            selection,
+            follow,
+            json: _,
+        } => {
+            if follow {
+                return Err(Error::InvalidInput(
+                    "live log streaming must be executed through execute_logs_follow".to_string(),
+                ));
+            }
+            let _: ResolvedTarget<SessionId> =
+                resolve_action_target(vpn, target.as_deref(), id.as_deref(), selection.as_deref())?;
+            Err(Error::Core(CoreError::UnsupportedOperation {
+                operation: "log-history".to_string(),
+            }))
         }
         Commands::Connect {
             target,
@@ -165,8 +217,133 @@ pub async fn execute_subcommand(vpn: &VpnService, command: Commands) -> Result<S
     }
 }
 
+async fn execute_list_configs(vpn: &VpnService, json: bool) -> Result<String> {
+    let configs = vpn.list_configs().await?;
+    if json {
+        let dto = ConfigsListDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            configs: configs.iter().map(ConfigProfileDto::from).collect(),
+        };
+        serialize_json(&dto)
+    } else if configs.is_empty() {
+        Ok("No configuration profiles found.".to_string())
+    } else {
+        let mut lines = Vec::with_capacity(configs.len());
+        for cfg in &configs {
+            let last_used = cfg.last_used.as_deref().unwrap_or("(never)");
+            lines.push(format!(
+                "{}  [last used: {last_used}]  ({})",
+                cfg.name, cfg.id
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+async fn execute_list_sessions(vpn: &VpnService, json: bool) -> Result<String> {
+    let sessions = vpn.list_sessions().await?;
+    let connected_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Connected)
+        .count();
+    let paused_count = sessions
+        .iter()
+        .filter(|s| s.status_kind == SessionStatusKind::Paused)
+        .count();
+    if json {
+        let dto = SessionsListDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            connected_count,
+            paused_count,
+            sessions: sessions.iter().map(SessionDto::from).collect(),
+        };
+        serialize_json(&dto)
+    } else if sessions.is_empty() {
+        Ok("No active sessions.".to_string())
+    } else {
+        let mut lines = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            let dev = session.device.as_deref().unwrap_or("-");
+            let endpoint = session.connected_to.as_deref().unwrap_or("-");
+            lines.push(format!(
+                "{} [{}] ({dev}) {endpoint} :: {}",
+                session.config_name,
+                session.status_kind.label(),
+                session.status
+            ));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+async fn execute_stats(
+    vpn: &VpnService,
+    target: Option<&str>,
+    id: Option<&str>,
+    selection: Option<&str>,
+    json: bool,
+) -> Result<String> {
+    let (stats, errors) = if target.is_some() || id.is_some() {
+        let resolved: ResolvedTarget<SessionId> =
+            resolve_action_target(vpn, target, id, selection)?;
+        let (session_id, value) = vpn.session_stats_for(resolved.as_target()).await?;
+        let mut stats = BTreeMap::new();
+        stats.insert(session_id.to_string(), SessionStatsDto::from(&value));
+        (stats, BTreeMap::new())
+    } else {
+        if let Some(raw_selection) = selection {
+            verify_selection_arg(vpn, raw_selection)?;
+        }
+        let report = vpn.all_session_stats().await?;
+        let mut stats = BTreeMap::new();
+        let mut errors = BTreeMap::new();
+        for (session_id, result) in report {
+            match result {
+                Ok(value) => {
+                    stats.insert(session_id.to_string(), SessionStatsDto::from(&value));
+                }
+                Err(err) => {
+                    errors.insert(session_id.to_string(), err.to_string());
+                }
+            }
+        }
+        (stats, errors)
+    };
+
+    if json {
+        let dto = StatsReportDto {
+            backend: vpn.backend_name().to_string(),
+            selection_identity: vpn.selection_identity().as_str().to_string(),
+            stats,
+            errors,
+        };
+        serialize_json(&dto)
+    } else if stats.is_empty() && errors.is_empty() {
+        Ok("No active sessions.".to_string())
+    } else {
+        let mut lines = Vec::new();
+        for (session_id, entry) in &stats {
+            lines.push(format!(
+                "{session_id}: in={}B out={}B tun_in={}B tun_out={}B reconnects={}",
+                entry.bytes_in,
+                entry.bytes_out,
+                entry.tun_bytes_in,
+                entry.tun_bytes_out,
+                entry.n_reconnect
+            ));
+        }
+        for (session_id, err) in &errors {
+            lines.push(format!("{session_id}: error: {err}"));
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
 async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) -> Result<String> {
     match command {
+        ConfigCommands::List { json } => execute_list_configs(vpn, json).await,
         ConfigCommands::Import {
             file,
             name,
@@ -176,12 +353,7 @@ async fn execute_config_subcommand(vpn: &VpnService, command: ConfigCommands) ->
             json,
         } => {
             if let Some(raw_selection) = selection.as_deref() {
-                if raw_selection.trim().is_empty() {
-                    return Err(Error::InvalidInput(
-                        "selection identity must not be empty".to_string(),
-                    ));
-                }
-                vpn.verify_selection(&SelectionIdentity::new(raw_selection))?;
+                verify_selection_arg(vpn, raw_selection)?;
             }
             let req = ImportConfigRequest {
                 file_path: file,
@@ -312,7 +484,7 @@ fn format_status_text(snapshot: &StatusSnapshot) -> String {
     lines.join("\n")
 }
 
-fn serialize_json<T: serde::Serialize>(value: &T) -> Result<String> {
+pub(crate) fn serialize_json<T: serde::Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|err| Error::OutputSerialization {
         context: "JSON output".to_string(),
         message: err.to_string(),
@@ -320,7 +492,7 @@ fn serialize_json<T: serde::Serialize>(value: &T) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -335,18 +507,18 @@ mod tests {
     };
     use operettui_core::error::{Error as CoreError, Result as CoreResult};
 
-    struct NonLinuxBackend {
+    pub(crate) struct NonLinuxBackend {
         missing: bool,
         fail_configs: bool,
         fail_stats: bool,
         configs: Vec<ConfigProfile>,
         sessions: Vec<Session>,
-        capabilities: BackendCapabilities,
-        calls: Mutex<Vec<String>>,
+        pub(crate) capabilities: BackendCapabilities,
+        pub(crate) calls: Mutex<Vec<String>>,
     }
 
     impl NonLinuxBackend {
-        fn sample() -> Self {
+        pub(crate) fn sample() -> Self {
             Self {
                 missing: false,
                 fail_configs: false,
@@ -384,10 +556,12 @@ mod tests {
                 sessions: vec![Session {
                     id: SessionId::new("session:rack"),
                     config_name: "RackNerd".to_string(),
+                    lookup_names: Vec::new(),
                     created: None,
                     pid: Some(1234),
                     owner: Some("user".to_string()),
                     device: Some("tun0".to_string()),
+                    dco: None,
                     connected_to: Some("udp:1.2.3.4:1194".to_string()),
                     status: "Connection, Client connected".to_string(),
                     status_kind: SessionStatusKind::Connected,
@@ -718,16 +892,7 @@ mod tests {
     #[tokio::test]
     async fn unsupported_operations_fail_before_listing_or_dispatch() {
         let mut backend = NonLinuxBackend::sample();
-        backend.capabilities = BackendCapabilities {
-            pause_resume: false,
-            restart: false,
-            session_stats: false,
-            multi_session: false,
-            live_logs: false,
-            import_config: false,
-            remove_config: false,
-            manage_config: false,
-        };
+        backend.capabilities = BackendCapabilities::none();
         let backend = Arc::new(backend);
         let vpn = VpnService::new(backend.clone());
         let commands = vec![
@@ -1101,16 +1266,7 @@ mod tests {
     #[tokio::test]
     async fn stale_selection_fails_before_capability_checks_and_dispatch() {
         let mut backend = NonLinuxBackend::sample();
-        backend.capabilities = BackendCapabilities {
-            pause_resume: false,
-            restart: false,
-            session_stats: false,
-            multi_session: false,
-            live_logs: false,
-            import_config: false,
-            remove_config: false,
-            manage_config: false,
-        };
+        backend.capabilities = BackendCapabilities::none();
         let backend = Arc::new(backend);
         let vpn = VpnService::new(backend.clone());
 
@@ -1125,6 +1281,25 @@ mod tests {
                 target: None,
                 id: Some("ses:1".to_string()),
                 selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Stats {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Stats {
+                target: None,
+                id: None,
+                selection: Some("wrong-sel".to_string()),
+                json: true,
+            },
+            Commands::Logs {
+                target: None,
+                id: Some("ses:1".to_string()),
+                selection: Some("wrong-sel".to_string()),
+                follow: false,
                 json: true,
             },
             Commands::Config {
@@ -1168,5 +1343,78 @@ mod tests {
             *backend.calls.lock().expect("calls lock"),
             Vec::<String>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn read_commands_emit_stable_finite_json_and_handle_partial_stats() {
+        let mut backend = NonLinuxBackend::sample();
+        backend.sessions.push(Session {
+            id: SessionId::new("session:paused"),
+            config_name: "PausedVPN".to_string(),
+            lookup_names: Vec::new(),
+            created: None,
+            pid: None,
+            owner: None,
+            device: Some("tun1".to_string()),
+            dco: None,
+            connected_to: None,
+            status: "Paused".to_string(),
+            status_kind: SessionStatusKind::Paused,
+        });
+        backend.fail_stats = true;
+        let vpn = VpnService::new(Arc::new(backend));
+
+        let configs_out = execute_subcommand(&vpn, Commands::Configs { json: true })
+            .await
+            .expect("configs json");
+        let list_out = execute_subcommand(
+            &vpn,
+            Commands::Config {
+                command: ConfigCommands::List { json: true },
+            },
+        )
+        .await
+        .expect("config list json");
+        assert_eq!(configs_out, list_out);
+        let configs_json: ConfigsListDto = serde_json::from_str(&configs_out).expect("parse dto");
+        assert_eq!(configs_json.configs.len(), 2);
+
+        let sessions_out = execute_subcommand(&vpn, Commands::Sessions { json: true })
+            .await
+            .expect("sessions json");
+        let sessions_json: SessionsListDto =
+            serde_json::from_str(&sessions_out).expect("parse sessions");
+        assert_eq!(sessions_json.connected_count, 1);
+        assert_eq!(sessions_json.paused_count, 1);
+
+        let stats_out = execute_subcommand(
+            &vpn,
+            Commands::Stats {
+                target: None,
+                id: None,
+                selection: None,
+                json: true,
+            },
+        )
+        .await
+        .expect("stats partial json");
+        let stats_json: StatsReportDto = serde_json::from_str(&stats_out).expect("parse stats");
+        assert_eq!(stats_json.stats, BTreeMap::new());
+        assert_eq!(stats_json.errors.len(), 2);
+
+        let mut no_stats = NonLinuxBackend::sample();
+        no_stats.capabilities.session_stats = false;
+        let err = execute_subcommand(
+            &VpnService::new(Arc::new(no_stats)),
+            Commands::Stats {
+                target: Some("tun0".to_string()),
+                id: None,
+                selection: None,
+                json: true,
+            },
+        )
+        .await
+        .expect_err("stats disabled");
+        assert_eq!(err.code(), "unsupported_operation");
     }
 }

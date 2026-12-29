@@ -6,20 +6,21 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures::Stream;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Error as ProcessError, Result as ProcessResult};
 use crate::parser::{
-    parse_config_import_output, parse_configs_json, parse_log_line, parse_session_stats_json,
-    parse_sessions_list, parse_version_details, parse_version_output,
+    parse_config_import_output, parse_configs_json, parse_configs_text, parse_help_flags,
+    parse_log_line, parse_session_stats_json, parse_session_stats_text, parse_sessions_list,
+    parse_version_details, parse_version_output,
 };
 use operettui_core::backend::{LogStream, VpnBackend};
 use operettui_core::domain::{
@@ -46,22 +47,136 @@ pub fn expand_tilde_path(path: &Path) -> PathBuf {
 
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_CHANNEL_CAPACITY: usize = 256;
+const MAX_LOG_STDERR_BYTES: usize = 8 * 1024;
 
-/// Linux log stream owning the Tokio channel receiver and reader task.
+type StopSignal = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
+fn signal_stop(stop_tx: &StopSignal) {
+    let tx = stop_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(tx) = tx {
+        let _ = tx.send(());
+    }
+}
+
+fn append_stderr_line(buf: &mut String, truncated: &mut bool, line: &str) {
+    const MARKER: &str = "\n... (stderr truncated)";
+    if *truncated {
+        return;
+    }
+    let sep_len = usize::from(!buf.is_empty());
+    if buf.len() + sep_len + line.len() > MAX_LOG_STDERR_BYTES {
+        let remaining = MAX_LOG_STDERR_BYTES.saturating_sub(buf.len() + sep_len);
+        if remaining > 0 {
+            if sep_len == 1 {
+                buf.push('\n');
+            }
+            let mut end = remaining.min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.push_str(&line[..end]);
+        }
+        buf.push_str(MARKER);
+        *truncated = true;
+        return;
+    }
+    if sep_len == 1 {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+}
+
+async fn drain_and_wait_child(
+    child: &mut Child,
+    mut stdout_lines: Option<tokio::io::Lines<BufReader<ChildStdout>>>,
+    mut stderr_lines: Option<tokio::io::Lines<BufReader<ChildStderr>>>,
+) {
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                let _ = status;
+                return;
+            }
+            res = async {
+                match stdout_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if stdout_lines.is_some() => {
+                if !matches!(res, Ok(Some(_))) {
+                    stdout_lines = None;
+                }
+            }
+            res = async {
+                match stderr_lines.as_mut() {
+                    Some(reader) => reader.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if stderr_lines.is_some() => {
+                if !matches!(res, Ok(Some(_))) {
+                    stderr_lines = None;
+                }
+            }
+        }
+    }
+}
+
+async fn graceful_terminate_child(
+    child: &mut Child,
+    stdout_lines: Option<tokio::io::Lines<BufReader<ChildStdout>>>,
+    stderr_lines: Option<tokio::io::Lines<BufReader<ChildStderr>>>,
+    timeout: Duration,
+) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    #[cfg(unix)]
+    if let Some(raw_pid) = child.id()
+        && let Ok(pid_i32) = i32::try_from(raw_pid)
+        && let Some(pid) = rustix::process::Pid::from_raw(pid_i32)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+    }
+
+    if tokio::time::timeout(
+        timeout,
+        drain_and_wait_child(child, stdout_lines, stderr_lines),
+    )
+    .await
+    .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// Linux log stream owning the Tokio channel receiver and graceful-stop signal.
 ///
-/// Dropping it aborts the reader task; the child process was spawned with
-/// `kill_on_drop(true)`, so it is terminated as well.
+/// Dropping it signals the reader task to terminate `openvpn3 log` with
+/// `SIGTERM` (falling back to a forced kill after the configured timeout)
+/// without aborting the cleanup task. Calling [`LogStream::shutdown`] also
+/// awaits child exit.
 #[derive(Debug)]
 pub struct CliLogStream {
     rx: mpsc::Receiver<Result<LogEntry>>,
-    task: JoinHandle<()>,
+    stop_tx: StopSignal,
 }
 
 impl CliLogStream {
     #[must_use]
-    pub fn new(rx: mpsc::Receiver<Result<LogEntry>>, task: JoinHandle<()>) -> Self {
-        Self { rx, task }
+    pub fn new(rx: mpsc::Receiver<Result<LogEntry>>, stop_tx: StopSignal) -> Self {
+        Self { rx, stop_tx }
     }
 }
 
@@ -75,7 +190,7 @@ impl Stream for CliLogStream {
 
 impl Drop for CliLogStream {
     fn drop(&mut self) {
-        self.task.abort();
+        signal_stop(&self.stop_tx);
     }
 }
 
@@ -90,6 +205,87 @@ pub const fn session_action_flag(action: SessionAction) -> &'static str {
         SessionAction::Restart => "--restart",
         SessionAction::Disconnect => "--disconnect",
     }
+}
+
+/// Observed CLI feature flags captured from `probe()` `--help` screens and
+/// confirmed unsupported-flag errors. `None` means not yet observed.
+#[derive(Debug, Default)]
+struct ObservedFeatures {
+    configs_list_json: Option<bool>,
+    session_stats: Option<bool>,
+    session_stats_json: Option<bool>,
+    pause_resume: Option<bool>,
+    restart: Option<bool>,
+    live_logs: Option<bool>,
+    import_config: Option<bool>,
+    import_tags: Option<bool>,
+    import_ephemeral: Option<bool>,
+    remove_config: Option<bool>,
+    manage_config: Option<bool>,
+}
+
+/// Returns `true` only when `err` is a confirmed CLI unsupported-option error for `--<flag>`.
+///
+/// Permission errors, D-Bus errors, timeouts, missing binaries, and parse errors
+/// always return `false`.
+#[must_use]
+pub fn is_unsupported_flag_error(err: &ProcessError, flag: &str) -> bool {
+    let ProcessError::CommandFailed { message, .. } = err else {
+        return false;
+    };
+    if flag.is_empty() {
+        return false;
+    }
+    let needle = format!("--{}", flag.to_ascii_lowercase());
+    let phrases = [
+        "unrecognized option",
+        "unknown option",
+        "unknown argument",
+        "invalid option",
+    ];
+    for line in message.lines() {
+        let lower = line.to_ascii_lowercase();
+        for phrase in phrases {
+            let mut offset = 0;
+            while let Some(rel) = lower[offset..].find(phrase) {
+                let start = offset + rel;
+                let prev_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+                let after_start = start + phrase.len();
+                offset = after_start;
+                if !prev_ok {
+                    continue;
+                }
+                let after = &lower[after_start..];
+                if !matches!(after.as_bytes().first(), Some(b' ' | b'\t' | b':')) {
+                    continue;
+                }
+                let mut rest = after.trim_start_matches([' ', '\t', ':']);
+                let closing_quote = match rest.chars().next() {
+                    Some('\'') => Some('\''),
+                    Some('"') => Some('"'),
+                    Some('`') => Some('`'),
+                    Some('‘') => Some('’'),
+                    Some('“') => Some('”'),
+                    _ => None,
+                };
+                if closing_quote.is_some() {
+                    rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+                }
+                if let Some(tail) = rest.strip_prefix(&needle) {
+                    let boundary_ok = match closing_quote {
+                        Some(quote) => tail.starts_with(quote),
+                        None => {
+                            tail.is_empty() || tail.chars().next().is_some_and(char::is_whitespace)
+                        }
+                    };
+                    if boundary_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// [`VpnBackend`] implementation that shells out to the `openvpn3` CLI.
@@ -107,6 +303,8 @@ pub struct CliBackend {
     binary: PathBuf,
     query_timeout: Duration,
     action_timeout: Duration,
+    graceful_stop_timeout: Duration,
+    observed: Arc<RwLock<ObservedFeatures>>,
 }
 
 impl CliBackend {
@@ -117,6 +315,8 @@ impl CliBackend {
             binary: binary.into(),
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             action_timeout: DEFAULT_ACTION_TIMEOUT,
+            graceful_stop_timeout: DEFAULT_GRACEFUL_STOP_TIMEOUT,
+            observed: Arc::new(RwLock::new(ObservedFeatures::default())),
         }
     }
 
@@ -131,7 +331,43 @@ impl CliBackend {
             binary: binary.into(),
             query_timeout,
             action_timeout,
+            graceful_stop_timeout: DEFAULT_GRACEFUL_STOP_TIMEOUT,
+            observed: Arc::new(RwLock::new(ObservedFeatures::default())),
         }
+    }
+
+    /// Overrides the bounded wait after `SIGTERM` before force-killing `openvpn3 log`.
+    #[must_use]
+    pub fn with_graceful_stop_timeout(mut self, timeout: Duration) -> Self {
+        self.graceful_stop_timeout = timeout;
+        self
+    }
+
+    fn read_observed<R>(&self, f: impl FnOnce(&ObservedFeatures) -> R) -> R {
+        let guard = self
+            .observed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard)
+    }
+
+    fn write_observed(&self, f: impl FnOnce(&mut ObservedFeatures)) {
+        let mut guard = self
+            .observed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard);
+    }
+
+    async fn probe_help_flags(
+        &self,
+        subcommand: &str,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        let stdout = self
+            .run_command(&[subcommand, "--help"], self.query_timeout)
+            .await
+            .ok()?;
+        parse_help_flags(&stdout)
     }
 
     async fn run_command<S: AsRef<OsStr>>(
@@ -189,6 +425,40 @@ impl CliBackend {
 
         Ok(stdout)
     }
+
+    async fn run_json_or_text_fallback<T, R, W, PJ, PT>(
+        &self,
+        json_args: &[&str],
+        text_args: &[&str],
+        read_flag: R,
+        write_flag: W,
+        parse_json: PJ,
+        parse_text: PT,
+    ) -> Result<T>
+    where
+        R: FnOnce(&ObservedFeatures) -> Option<bool>,
+        W: FnOnce(&mut ObservedFeatures, bool),
+        PJ: FnOnce(&str) -> Result<T>,
+        PT: FnOnce(&str) -> Result<T>,
+    {
+        if self.read_observed(read_flag) == Some(false) {
+            let stdout = self.run_command(text_args, self.query_timeout).await?;
+            return parse_text(&stdout);
+        }
+
+        match self.run_command(json_args, self.query_timeout).await {
+            Ok(stdout) => {
+                self.write_observed(|obs| write_flag(obs, true));
+                parse_json(&stdout)
+            }
+            Err(err) if is_unsupported_flag_error(&err, "json") => {
+                self.write_observed(|obs| write_flag(obs, false));
+                let stdout = self.run_command(text_args, self.query_timeout).await?;
+                parse_text(&stdout)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -198,16 +468,19 @@ impl VpnBackend for CliBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            pause_resume: true,
-            restart: true,
-            session_stats: true,
+        self.read_observed(|obs| BackendCapabilities {
+            pause_resume: obs.pause_resume.unwrap_or(true),
+            restart: obs.restart.unwrap_or(true),
+            session_stats: obs.session_stats.unwrap_or(true),
             multi_session: true,
-            live_logs: true,
-            import_config: true,
-            remove_config: true,
-            manage_config: true,
-        }
+            live_logs: obs.live_logs.unwrap_or(true),
+            log_history: false,
+            import_config: obs.import_config.unwrap_or(true),
+            import_tags: obs.import_tags.unwrap_or(true),
+            import_ephemeral: obs.import_ephemeral.unwrap_or(true),
+            remove_config: obs.remove_config.unwrap_or(true),
+            manage_config: obs.manage_config.unwrap_or(true),
+        })
     }
 
     fn selection_identity(&self) -> SelectionIdentity {
@@ -218,7 +491,6 @@ impl VpnBackend for CliBackend {
     async fn probe(&self) -> BackendProbe {
         let backend = self.backend_name();
         let selection_identity = self.selection_identity();
-        let capabilities = self.capabilities();
         let binary_display = self.binary.display().to_string();
 
         let (cli_version, core_version) =
@@ -233,7 +505,7 @@ impl VpnBackend for CliBackend {
                         service_context: Some(dbus_service_context(None)),
                         runtime_ready: false,
                         readiness_error: Some(err.to_string()),
-                        capabilities,
+                        capabilities: self.capabilities(),
                     };
                 }
                 Err(err) => {
@@ -245,7 +517,7 @@ impl VpnBackend for CliBackend {
                         service_context: Some(dbus_service_context(None)),
                         runtime_ready: false,
                         readiness_error: Some(err.to_string()),
-                        capabilities,
+                        capabilities: self.capabilities(),
                     };
                 }
             };
@@ -256,6 +528,53 @@ impl VpnBackend for CliBackend {
             format!("{cli_version} ({binary_display})")
         };
         let service_context = dbus_service_context(core_version.as_deref());
+
+        let (
+            configs_list_flags,
+            session_stats_flags,
+            config_import_flags,
+            config_manage_flags,
+            config_remove_flags,
+            session_manage_flags,
+            log_flags,
+        ) = futures::join!(
+            self.probe_help_flags("configs-list"),
+            self.probe_help_flags("session-stats"),
+            self.probe_help_flags("config-import"),
+            self.probe_help_flags("config-manage"),
+            self.probe_help_flags("config-remove"),
+            self.probe_help_flags("session-manage"),
+            self.probe_help_flags("log"),
+        );
+
+        self.write_observed(|obs| {
+            if let Some(flags) = &configs_list_flags {
+                obs.configs_list_json = Some(flags.contains("json"));
+            }
+            if let Some(flags) = &session_stats_flags {
+                obs.session_stats_json = Some(flags.contains("json"));
+                obs.session_stats = Some(flags.contains("path"));
+            }
+            if let Some(flags) = &config_import_flags {
+                let has_config = flags.contains("config");
+                obs.import_config = Some(has_config);
+                obs.import_tags = Some(flags.contains("tag"));
+                obs.import_ephemeral = Some(has_config);
+            }
+            if let Some(flags) = &config_manage_flags {
+                obs.manage_config = Some(flags.contains("rename"));
+            }
+            if let Some(flags) = &config_remove_flags {
+                obs.remove_config = Some(flags.contains("path"));
+            }
+            if let Some(flags) = &session_manage_flags {
+                obs.pause_resume = Some(flags.contains("pause") && flags.contains("resume"));
+                obs.restart = Some(flags.contains("restart"));
+            }
+            if let Some(flags) = &log_flags {
+                obs.live_logs = Some(flags.contains("session-path"));
+            }
+        });
 
         let (runtime_ready, readiness_error) = match self.list_sessions().await {
             Ok(_) => (true, None),
@@ -270,7 +589,7 @@ impl VpnBackend for CliBackend {
             service_context: Some(service_context),
             runtime_ready,
             readiness_error,
-            capabilities,
+            capabilities: self.capabilities(),
         }
     }
 
@@ -294,10 +613,15 @@ impl VpnBackend for CliBackend {
     }
 
     async fn list_configs(&self) -> Result<Vec<ConfigProfile>> {
-        let stdout = self
-            .run_command(&["configs-list", "--json"], self.query_timeout)
-            .await?;
-        parse_configs_json(&stdout)
+        self.run_json_or_text_fallback(
+            &["configs-list", "--json"],
+            &["configs-list"],
+            |obs| obs.configs_list_json,
+            |obs, supported| obs.configs_list_json = Some(supported),
+            parse_configs_json,
+            parse_configs_text,
+        )
+        .await
     }
 
     async fn list_sessions(&self) -> Result<Vec<Session>> {
@@ -308,13 +632,17 @@ impl VpnBackend for CliBackend {
     }
 
     async fn session_stats(&self, session_id: &SessionId) -> Result<SessionStats> {
-        let stdout = self
-            .run_command(
-                &["session-stats", "--json", "--path", session_id.as_str()],
-                self.query_timeout,
-            )
-            .await?;
-        parse_session_stats_json(&stdout)
+        let json_args = ["session-stats", "--json", "--path", session_id.as_str()];
+        let text_args = ["session-stats", "--path", session_id.as_str()];
+        self.run_json_or_text_fallback(
+            &json_args,
+            &text_args,
+            |obs| obs.session_stats_json,
+            |obs, supported| obs.session_stats_json = Some(supported),
+            parse_session_stats_json,
+            parse_session_stats_text,
+        )
+        .await
     }
 
     async fn start_session(&self, config_id: &ConfigId) -> Result<ActionOutcome> {
@@ -384,13 +712,25 @@ impl VpnBackend for CliBackend {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, rx) = mpsc::channel(LOG_CHANNEL_CAPACITY);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+        let stop_tx_shutdown = Arc::clone(&stop_tx);
+        let graceful_stop_timeout = self.graceful_stop_timeout;
 
         let task = tokio::spawn(async move {
             let mut stdout_lines = stdout.map(|out| BufReader::new(out).lines());
             let mut stderr_lines = stderr.map(|err| BufReader::new(err).lines());
+            let mut stderr_buf = String::new();
+            let mut stderr_truncated = false;
+            let mut stop_requested = false;
 
             while stdout_lines.is_some() || stderr_lines.is_some() {
                 tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => {
+                        stop_requested = true;
+                        break;
+                    }
                     res = async {
                         match stdout_lines.as_mut() {
                             Some(reader) => reader.next_line().await,
@@ -399,13 +739,27 @@ impl VpnBackend for CliBackend {
                     }, if stdout_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
-                                    return;
+                                let entry = parse_log_line(&line);
+                                let stop_or_closed = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_rx => true,
+                                    send_res = tx.send(Ok(entry)) => send_res.is_err(),
+                                };
+                                if stop_or_closed {
+                                    stop_requested = true;
+                                    break;
                                 }
                             }
                             Ok(None) => stdout_lines = None,
                             Err(err) => {
                                 let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                graceful_terminate_child(
+                                    &mut child,
+                                    stdout_lines,
+                                    stderr_lines,
+                                    graceful_stop_timeout,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -418,13 +772,18 @@ impl VpnBackend for CliBackend {
                     }, if stderr_lines.is_some() => {
                         match res {
                             Ok(Some(line)) => {
-                                if tx.send(Ok(parse_log_line(&line))).await.is_err() {
-                                    return;
-                                }
+                                append_stderr_line(&mut stderr_buf, &mut stderr_truncated, &line);
                             }
                             Ok(None) => stderr_lines = None,
                             Err(err) => {
                                 let _ = tx.send(Err(ProcessError::Io(err).into())).await;
+                                graceful_terminate_child(
+                                    &mut child,
+                                    stdout_lines,
+                                    stderr_lines,
+                                    graceful_stop_timeout,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -432,19 +791,52 @@ impl VpnBackend for CliBackend {
                 }
             }
 
-            let error = match child.wait().await {
+            if stop_requested {
+                graceful_terminate_child(
+                    &mut child,
+                    stdout_lines,
+                    stderr_lines,
+                    graceful_stop_timeout,
+                )
+                .await;
+                return;
+            }
+
+            let wait_result = tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
+                    graceful_terminate_child(&mut child, None, None, graceful_stop_timeout).await;
+                    return;
+                }
+                res = child.wait() => res,
+            };
+
+            let error = match wait_result {
                 Ok(status) if status.success() => return,
-                Ok(status) => ProcessError::CommandFailed {
-                    command: "openvpn3 log".to_string(),
-                    code: status.code(),
-                    message: "log process exited unsuccessfully".to_string(),
-                },
+                Ok(status) => {
+                    let message = if stderr_buf.trim().is_empty() {
+                        "log process exited unsuccessfully".to_string()
+                    } else {
+                        stderr_buf.trim().to_string()
+                    };
+                    ProcessError::CommandFailed {
+                        command: "openvpn3 log".to_string(),
+                        code: status.code(),
+                        message,
+                    }
+                }
                 Err(err) => ProcessError::Io(err),
             };
             let _ = tx.send(Err(error.into())).await;
         });
 
-        Ok(Box::pin(CliLogStream::new(rx, task)))
+        Ok(LogStream::with_shutdown(
+            CliLogStream::new(rx, stop_tx),
+            move || async move {
+                signal_stop(&stop_tx_shutdown);
+                let _ = task.await;
+            },
+        ))
     }
 
     async fn import_config(&self, req: &ImportConfigRequest) -> Result<ImportedConfig> {
@@ -501,6 +893,12 @@ impl VpnBackend for CliBackend {
             validated_tags.push(validate_cli_arg("tag", trimmed)?);
         }
 
+        if !validated_tags.is_empty() && self.read_observed(|obs| obs.import_tags) == Some(false) {
+            return Err(Error::UnsupportedOperation {
+                operation: "config-import --tag".to_string(),
+            });
+        }
+
         let safe_path = if expanded.to_string_lossy().starts_with('-') {
             Path::new(".").join(&expanded)
         } else {
@@ -524,7 +922,16 @@ impl VpnBackend for CliBackend {
             args.push(OsString::from(tag));
         }
 
-        let stdout = self.run_command(&args, self.action_timeout).await?;
+        let stdout = match self.run_command(&args, self.action_timeout).await {
+            Ok(stdout) => stdout,
+            Err(err) if !validated_tags.is_empty() && is_unsupported_flag_error(&err, "tag") => {
+                self.write_observed(|obs| obs.import_tags = Some(false));
+                return Err(Error::UnsupportedOperation {
+                    operation: "config-import --tag".to_string(),
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
         let path = parse_config_import_output(&stdout)?;
 
         let effective_name = validated_name.map_or_else(
@@ -560,9 +967,14 @@ impl VpnBackend for CliBackend {
     }
 
     async fn rename_config(&self, config_id: &ConfigId, new_name: &str) -> Result<ActionOutcome> {
+        if self.read_observed(|obs| obs.manage_config) == Some(false) {
+            return Err(Error::UnsupportedOperation {
+                operation: "config-rename".to_string(),
+            });
+        }
         let trimmed_path = validate_cli_arg("configuration path", config_id.as_str())?;
         let trimmed_name = validate_cli_arg("new profile name", new_name)?;
-        let stdout = self
+        let stdout = match self
             .run_command(
                 &[
                     "config-manage",
@@ -573,7 +985,17 @@ impl VpnBackend for CliBackend {
                 ],
                 self.action_timeout,
             )
-            .await?;
+            .await
+        {
+            Ok(stdout) => stdout,
+            Err(err) if is_unsupported_flag_error(&err, "rename") => {
+                self.write_observed(|obs| obs.manage_config = Some(false));
+                return Err(Error::UnsupportedOperation {
+                    operation: "config-rename".to_string(),
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
         Ok(ActionOutcome {
             message: stdout.trim().to_string(),
         })

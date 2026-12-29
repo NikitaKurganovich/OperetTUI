@@ -1,0 +1,17 @@
+Configuration path
+Imported                        Last used                 Used
+Configuration Name                                        Owner
+Tags
+------------------------------------------------------------------------------
+/net/openvpn/v3/configuration/7341ce64xea66x499bxb077x63311882051d
+2026-12-04 14:49:49             2026-12-18 22:19:15       12
+ExampleVPN                                                alice
+Tags: (none)
+
+/net/openvpn/v3/configuration/11111111x2222x3333x4444x555555555555
+2026-12-05 09:00:00                                       0
+Office EU Gateway                                         bob
+Invalid: unsupported cipher directive
+Tags: corporate-primary, europe-west, split-tunnel-enabled,
+      always-on-client
+------------------------------------------------------------------------------

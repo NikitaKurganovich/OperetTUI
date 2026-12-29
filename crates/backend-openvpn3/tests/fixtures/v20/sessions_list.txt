@@ -1,0 +1,8 @@
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/aaaa1111sbbbb2222scccc3333sdddd4444
+     Created: Wed Dec  4 14:50:00 2024                  PID: 7890
+       Owner: alice                                  Device: tun0
+ Config name: Legacy Office VPN
+Session name: 198.51.100.30:1194 (udp)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------

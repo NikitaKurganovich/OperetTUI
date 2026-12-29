@@ -11,7 +11,7 @@ A terminal user interface (TUI) and headless CLI for managing [OpenVPN 3 Linux](
 - **Session Control**: Start sessions in the background (`--background`), toggle pause/resume, and restart or disconnect sessions with confirmation prompts.
 - **Live Statistics & Throughput**: Polls `openvpn3 session-stats --json` and computes per-second tunnel RX/TX rates alongside packet counts, wire bytes, reconnects, and keepalive timeouts.
 - **Streaming Session Logs**: Tails `openvpn3 log` for the selected session with level-based coloring, auto-follow toggle, scrollback history (up to 2,000 lines), and clean child process termination on exit or session switch.
-- **Headless CLI Subcommands**: Script- and widget-friendly JSON/text interface (`status`, `connect`, `disconnect`, `pause`, `resume`, `restart`, `config import|remove|rename`, and `update`).
+- **Headless CLI Subcommands**: Script- and widget-friendly JSON/text interface (`status`, `configs`, `config list|ls`, `sessions`, `stats`, `logs --follow`, `connect`, `disconnect`, `pause`, `resume`, `restart`, `config import|remove|rename`, `backend show|use`, and `update`).
 - **Built-in Update Check & Remote Upgrades**: Embeds git build metadata (`operettui --version`), checks upstream commits via `operettui update --check`, and supports in-place upgrades via `operettui update` or `install.sh --upgrade`.
 - **Omarchy Shell Bar Widget**: Top/side bar status indicator, quick-toggle, session controls, profile switcher, `.ovpn` import/remove UI, and one-click OperetTUI launcher in `extensions/omarchy-shell/`.
 
@@ -110,6 +110,12 @@ Headless subcommands (all support `--json`):
 operettui backend show [--probe] [--json]
 operettui backend use <kind> [--executable <PATH>] [--json]
 operettui status --json [--no-stats]
+operettui configs [--json]
+operettui config list|ls [--json]
+operettui sessions [--json]
+operettui stats [<session-path-name-or-device>] [--selection <selection-id> [--id <opaque-id>]] [--json]
+operettui logs <session-path-name-or-device> [--follow|-f] [--json]
+operettui logs --selection <selection-id> --id <opaque-id> [--follow|-f] [--json]
 operettui connect <config-name-or-path> [--json]
 operettui connect --selection <selection-id> --id <opaque-id> [--json]
 operettui pause <session-path-name-or-device> [--json]
@@ -135,6 +141,30 @@ operettui update [--check] [--force] [--with-omarchy] [--json]
   ```
 - OpenVPN 3 Linux IDs are D-Bus object paths under `/net/openvpn/v3/configuration/...` and `/net/openvpn/v3/sessions/...`. They are validated by the OpenVPN 3 daemon's ACLs and existence checks on every call.
 - If `config.toml` changes or becomes invalid while the TUI is running, restart the TUI to pick up the updated backend selection.
+
+#### Live Logs (`logs --follow`) Contract
+
+- With `--follow --json`, `stdout` emits one compact NDJSON object per log line:
+  ```json
+  {"type":"log","backend":"openvpn3-linux","selection_identity":"v1:...","session":"/net/openvpn/v3/sessions/...","level":"status","message":"..."}
+  ```
+  `level` is one of `"error"`, `"warn"`, `"status"`, `"info"`, `"debug"`, or `"plain"`.
+  When live output is a pipe and an encoded line would exceed its atomic write limit, it is emitted as consecutive records with `fragment` values `"first"`, zero or more `"middle"`, and `"last"`. Concatenate their `message` fields to reconstruct the line; a missing `"last"` indicates an interrupted entry. Metadata and level are repeated. The field is omitted for unsplit records and finite history; raw-text output retains its existing splitting behavior.
+- Errors are reported on `stderr` (as `{ "ok": false, "code": "...", "error": "..." }` when `--json` is passed), preserving any records already emitted on `stdout`.
+- Exit statuses: `0` on clean EOF or broken pipe, `1` on startup/mid-stream/capability/stale-selection errors, `130` on `SIGINT` (Ctrl-C), and `143` on `SIGTERM`.
+- Interrupting or closing the pipe terminates the log reader subprocess cleanly without disconnecting the VPN tunnel.
+- Without `--follow`, `logs` requires bounded log history (`log_history`), which OpenVPN 3 Linux does not expose, and returns `unsupported_operation` without invoking the backend. `--lines` and finite history will be added when an adapter provides bounded history.
+
+#### OpenVPN 3 Linux Version Compatibility
+
+- `operettui backend show --probe` inspects `openvpn3 <subcommand> --help` output (when available) to report observed capabilities such as `import_tags`, `import_ephemeral`, `manage_config` (`--rename`), `live_logs`, and `log_history` (`false` on OpenVPN 3 Linux) separately from D-Bus readiness.
+- Read-only queries fall back only on confirmed unsupported-flag errors (`unrecognized option`, `unknown option`, `unknown argument`, `invalid option`):
+  - `configs-list --json` falls back to the `configs-list` text table (v18–v20) and caches the result on the adapter instance.
+  - `session-stats --json` falls back to plain-text dot-leader `session-stats` output and caches the result.
+  - `sessions-list` parses both `Connected to:` (v24+) and `Session name:` (v18–v23), normalizing placeholders (`(None)`, `(not available)`, `-`) to omitted values.
+- Permission errors, D-Bus errors, timeouts, and parse errors never trigger fallback.
+- Mutation commands (`config-import --tag`, `config-manage --rename`) run at most once and never replay without unsupported flags; unsupported options return `unsupported_operation`.
+- **Verification scope**: live-verified read-only against `OpenVPN3/Linux v27.2` (`OpenVPN core 3.11.8`) on Linux; `v20` and `v21`–`v23` formats are verified against sanitized upstream-format fixtures and fake CLI scripts.
 
 ## Omarchy Shell Bar Extension
 
@@ -255,6 +285,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 cargo clippy -p operettui --no-default-features --all-targets -- -D warnings
 cargo test -p operettui --no-default-features --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo test -p operettui-backend-openvpn3 --test real_openvpn3 -- --ignored --nocapture
 node --test extensions/omarchy-shell/tests/model.test.mjs
 cargo build -p operettui
 cargo build -p operettui --no-default-features --target-dir target-cli-only

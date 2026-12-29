@@ -87,10 +87,12 @@ fn ui_renders_empty_populated_modals_and_narrow_terminals_without_panic() {
             sessions: Ok(vec![Session {
                 id: SessionId::new("/net/openvpn/v3/sessions/ses1"),
                 config_name: "RackNerd".to_string(),
+                lookup_names: Vec::new(),
                 created: Some("2026-12-04 14:49:59".to_string()),
                 pid: Some(241_999),
                 owner: Some("babananick".to_string()),
                 device: Some("tun0".to_string()),
+                dco: None,
                 connected_to: Some("udp:142.11.255.34:1194".to_string()),
                 status: "Connection, Client connected".to_string(),
                 status_kind: SessionStatusKind::Connected,
