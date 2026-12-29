@@ -1,8 +1,0 @@
------------------------------------------------------------------------------
-        Path: /net/openvpn/v3/sessions/22222222s3333s4444s5555s666666666666
-     Created: 2024-03-10 12:05:00                       PID: 4321
-       Owner: alice                                  Device: tun0
- Config name: LegacyV21
-Session name: 198.51.100.20:1194 (udp)
-      Status: Connection, Client connected
------------------------------------------------------------------------------

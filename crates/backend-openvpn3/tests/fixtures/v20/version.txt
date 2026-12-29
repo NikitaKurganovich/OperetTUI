@@ -1,2 +1,0 @@
-OpenVPN3/Linux v20 (openvpn3)
-OpenVPN core 3.7.2 linux x86_64 64-bit

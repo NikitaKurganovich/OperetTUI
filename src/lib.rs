@@ -1,3 +1,10 @@
+pub mod backend;
+pub mod cli;
+pub mod commands;
 pub mod config;
-pub mod options;
-pub mod registry;
+pub mod error;
+pub mod logs;
+pub mod model;
+#[cfg(feature = "tui")]
+pub mod tui;
+pub mod update;

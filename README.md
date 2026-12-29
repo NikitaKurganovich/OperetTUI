@@ -219,43 +219,40 @@ Pass `--system` if you prefer `/usr/local/bin` over `~/.local/bin`, or invoke th
 
 ## Architecture
 
-OperetTUI is a Cargo workspace with one `operettui` executable. The root
-composes the selected backend, CLI presentation, and optional TUI.
+OperetTUI is a single Cargo crate with one `operettui` executable and an
+optional default-enabled `tui` feature.
 
 ```text
-Cargo.toml                      # Workspace and default-enabled tui feature
+Cargo.toml                  # Single crate with default-enabled tui feature
+build.rs                    # Build-time git version metadata
 src/
-  main.rs                       # Composition root
-  lib.rs                        # Config, options, and registry modules
-  config.rs                     # Persistent TOML v1 config loading and atomic updates
-  options.rs                    # Runtime options and legacy override migration checks
-  registry.rs                   # Backend factory registry and active-only wiring
-crates/
-  core/src/
-    backend.rs                  # VpnBackend and fallible live LogStream
-    domain.rs                   # VPN domain and opaque typed IDs
-    error.rs                    # Shared operation and lookup errors
-    service.rs                  # Shared execution, resolution, capabilities, observations
-  backend-openvpn3/src/         # OpenVPN 3 Linux process, parser, and wire DTO implementation
-  cli/src/                      # Clap commands, stable JSON DTOs, text presentation, updates
-  tui/src/
-    app/                        # TUI state and commands/events
-    key.rs                      # Internal key representation
-    ports.rs                    # Import path and selection watcher ports for the state machine
-    input.rs                    # Crossterm mapping
-    paths.rs                    # Native import path handling
-    runner.rs                   # Event loop using the shared VpnService
-    ui/                         # Ratatui rendering
-extensions/omarchy-shell/       # External CLI client and model tests
-tests/                          # Binary and Unix process integration tests
+  main.rs                   # Entry point (current_thread Tokio runtime)
+  lib.rs                    # Public module exports
+  cli.rs                    # Clap commands and argument parsing
+  commands.rs               # Headless command execution, text & JSON formatting
+  config.rs                 # Persistent TOML v1 config loading and atomic updates
+  error.rs                  # Typed operation and lookup errors
+  logs.rs                   # Live NDJSON / line-buffered log streaming
+  model.rs                  # Shared VPN domain and JSON contract types
+  update.rs                 # Self-update flow
+  backend/
+    mod.rs                  # OpenVPN 3 Linux backend (D-Bus fast path + CLI fallback)
+    dbus.rs                 # Direct OpenVPN 3 D-Bus adapter on Linux (zbus)
+    cli.rs                  # OpenVPN 3 CLI fallback and v20–v27 output parsers
+  tui/                      # Optional Ratatui/Crossterm TUI (feature = "tui")
+    mod.rs                  # Entry point and IEC/count formatters
+    app.rs                  # TUI state machine, keybindings, modals, path completion
+    runner.rs               # Batched event loop, config watcher, log stream manager
+    ui.rs                   # 4-pane Ratatui rendering and modals
+extensions/omarchy-shell/   # External CLI client and model/contract tests
+tests/                      # Binary, CLI-only mode, TUI render, and installer tests
 ```
 
-Core depends on no workspace crate. Backend, CLI, and TUI modules depend on
-core. CLI and TUI execute VPN operations through the same `VpnService`, which
-owns an injected backend and enforces supported operations. UI affordances use
-the shared capability rules. Backend-specific CLI options stay at the
-composition root. Core contains no TUI state, key events, filesystem completion,
-Clap, Serde/JSON, Tokio, Crossterm, or Ratatui.
+On Linux with the default `openvpn3` backend, read operations, session
+statistics, health probes, and session/config mutations communicate directly
+with `net.openvpn.v3.{configuration,sessions}` over D-Bus via `zbus`, while
+`config-import`, `session-start`, live log streaming, and custom `--executable`
+overrides use the `openvpn3` CLI.
 
 Omarchy continues to invoke the CLI as subprocesses. Public JSON preserves
 `path`, status tags, uppercase stats keys, and command outcomes. An additive
@@ -266,8 +263,8 @@ are passed through unchanged in value.
 
 ```bash
 # Headless build with no Ratatui or Crossterm dependencies
-cargo build -p operettui --no-default-features
-cargo run -p operettui --no-default-features -- status --json
+cargo build --no-default-features
+cargo run --no-default-features -- status --json
 ```
 
 The default build keeps bare `operettui` as the TUI entry point. A CLI-only
@@ -281,15 +278,14 @@ see the [architecture plan](docs/CLI_FIRST_ARCHITECTURE_PLAN.md).
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
-cargo clippy -p operettui --no-default-features --all-targets -- -D warnings
-cargo test -p operettui --no-default-features --all-targets
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-cargo test -p operettui-backend-openvpn3 --test real_openvpn3 -- --ignored --nocapture
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo clippy --no-default-features --all-targets -- -D warnings
+cargo test --no-default-features --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 node --test extensions/omarchy-shell/tests/model.test.mjs
-cargo build -p operettui
-cargo build -p operettui --no-default-features --target-dir target-cli-only
+cargo build
+cargo build --no-default-features --target-dir target-cli-only
 OPERETTUI_BIN=target/debug/operettui OPERETTUI_CLI_ONLY_BIN=target-cli-only/debug/operettui node --test extensions/omarchy-shell/tests/cli_contract.test.mjs
 bash -n install.sh extensions/omarchy-shell/install.sh && bash tests/install_scripts.sh
 ```
