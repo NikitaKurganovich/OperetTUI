@@ -33,6 +33,14 @@ pub struct Inventory {
     pub sessions: Result<Vec<Session>>,
 }
 
+struct StatusParts {
+    version: Result<String>,
+    configs: Result<Vec<ConfigProfile>>,
+    sessions: Result<Vec<Session>>,
+    stats: BTreeMap<String, SessionStats>,
+    stats_errors: BTreeMap<String, String>,
+}
+
 /// Concrete VPN backend (replaces `dyn VpnBackend` + `VpnService` + `BackendRegistry`).
 #[derive(Clone)]
 pub struct Backend {
@@ -355,81 +363,18 @@ impl Backend {
     pub async fn status(&self, include_stats: bool) -> Result<StatusSnapshot> {
         let capabilities = self.capabilities();
         let want_stats = include_stats && capabilities.session_stats;
-
-        let (version, configs_res, sessions_res, mut stats_map, mut stats_errors) = {
-            #[cfg(target_os = "linux")]
-            let dbus_res = if let Some(conn) = self.dbus().await {
-                let (ver, cfgs, ses_stats) = tokio::join!(
-                    dbus::version(conn),
-                    dbus::list_configs(conn),
-                    dbus::list_sessions_and_stats(conn, want_stats),
-                );
-                let (ses, stats) = match ses_stats {
-                    Ok((s, st)) => (Ok(s), st),
-                    Err(e) => (Err(e), BTreeMap::new()),
-                };
-                Some((ver, cfgs, ses, stats, BTreeMap::new()))
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "linux"))]
-            let dbus_res: Option<(
-                Result<String>,
-                Result<Vec<ConfigProfile>>,
-                Result<Vec<Session>>,
-                BTreeMap<String, SessionStats>,
-                BTreeMap<String, String>,
-            )> = None;
-
-            if let Some(res) = dbus_res {
-                res
-            } else {
-                let (ver, inv) = tokio::join!(self.version(), self.inventory());
-                let mut sm = BTreeMap::new();
-                let mut se = BTreeMap::new();
-                if want_stats && let Ok(sessions) = &inv.sessions {
-                    for (id, res) in self.fetch_stats_bounded(sessions).await {
-                        match res {
-                            Ok(v) => {
-                                sm.insert(id, v);
-                            }
-                            Err(e) => {
-                                se.insert(id, e.to_string());
-                            }
-                        }
-                    }
-                }
-                (ver, inv.configs, inv.sessions, sm, se)
-            }
-        };
+        let StatusParts {
+            version,
+            configs: configs_res,
+            sessions: sessions_res,
+            stats: stats_map,
+            stats_errors,
+        } = self.fetch_status_parts(want_stats).await;
 
         if let (Err(err @ Error::BackendUnavailable(_)), Err(Error::BackendUnavailable(_))) =
             (&configs_res, &sessions_res)
         {
             return Err(Error::BackendUnavailable(err.to_string()));
-        }
-
-        // Fill any missing stats over D-Bus if GetAll omitted `statistics`.
-        #[cfg(target_os = "linux")]
-        if want_stats
-            && let Ok(sessions) = &sessions_res
-            && stats_map.len() < sessions.len()
-        {
-            let missing: Vec<Session> = sessions
-                .iter()
-                .filter(|s| !stats_map.contains_key(&s.path))
-                .cloned()
-                .collect();
-            for (id, res) in self.fetch_stats_bounded(&missing).await {
-                match res {
-                    Ok(v) => {
-                        stats_map.insert(id, v);
-                    }
-                    Err(e) => {
-                        stats_errors.insert(id, e.to_string());
-                    }
-                }
-            }
         }
 
         let configs_available = configs_res.is_ok();
@@ -471,6 +416,72 @@ impl Backend {
                 stats_errors,
             }),
         })
+    }
+
+    async fn fetch_status_parts(&self, want_stats: bool) -> StatusParts {
+        #[cfg(target_os = "linux")]
+        if let Some(conn) = self.dbus().await {
+            let (version, configs, ses_stats) = tokio::join!(
+                dbus::version(conn),
+                dbus::list_configs(conn),
+                dbus::list_sessions_and_stats(conn, want_stats),
+            );
+            let (sessions, mut stats) = match ses_stats {
+                Ok((s, st)) => (Ok(s), st),
+                Err(e) => (Err(e), BTreeMap::new()),
+            };
+            let mut stats_errors = BTreeMap::new();
+            if want_stats
+                && let Ok(list) = &sessions
+                && stats.len() < list.len()
+            {
+                let missing: Vec<Session> = list
+                    .iter()
+                    .filter(|s| !stats.contains_key(&s.path))
+                    .cloned()
+                    .collect();
+                for (id, res) in self.fetch_stats_bounded(&missing).await {
+                    match res {
+                        Ok(v) => {
+                            stats.insert(id, v);
+                        }
+                        Err(e) => {
+                            stats_errors.insert(id, e.to_string());
+                        }
+                    }
+                }
+            }
+            return StatusParts {
+                version,
+                configs,
+                sessions,
+                stats,
+                stats_errors,
+            };
+        }
+
+        let (version, inv) = tokio::join!(self.version(), self.inventory());
+        let mut stats = BTreeMap::new();
+        let mut stats_errors = BTreeMap::new();
+        if want_stats && let Ok(sessions) = &inv.sessions {
+            for (id, res) in self.fetch_stats_bounded(sessions).await {
+                match res {
+                    Ok(v) => {
+                        stats.insert(id, v);
+                    }
+                    Err(e) => {
+                        stats_errors.insert(id, e.to_string());
+                    }
+                }
+            }
+        }
+        StatusParts {
+            version,
+            configs: inv.configs,
+            sessions: inv.sessions,
+            stats,
+            stats_errors,
+        }
     }
 
     async fn fetch_stats_bounded(

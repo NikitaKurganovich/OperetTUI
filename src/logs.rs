@@ -55,13 +55,13 @@ impl Drop for StdoutSink {
 impl StdoutSink {
     pub fn from_stdout() -> Result<Self> {
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
-        let mut max_record_bytes = None;
-        let mut hangup_stop = None;
 
         #[cfg(unix)]
-        let writer_res = {
+        let (writer_res, max_record_bytes, hangup_stop) = {
             use std::os::unix::io::AsFd as _;
-            if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+            let mut max_record_bytes = None;
+            let mut hangup_stop = None;
+            let writer_res = if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
                 let is_fifo = rustix::fs::fstat(&fd).is_ok_and(|st| {
                     rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Fifo
                 });
@@ -81,12 +81,13 @@ impl StdoutSink {
                 spawn_writer(std::fs::File::from(fd))
             } else {
                 spawn_writer(std::io::stdout())
-            }
+            };
+            (writer_res, max_record_bytes, hangup_stop)
         };
         #[cfg(not(unix))]
-        let writer_res = {
+        let (writer_res, max_record_bytes, hangup_stop) = {
             let _ = closed_tx;
-            spawn_writer(std::io::stdout())
+            (spawn_writer(std::io::stdout()), None, None)
         };
 
         Ok(Self {

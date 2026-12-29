@@ -171,9 +171,19 @@ pub async fn run(options: RunnerOptions, backend: Backend, config_path: PathBuf)
         ui_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         #[cfg(unix)]
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        #[cfg(not(unix))]
-        let mut sigterm = ();
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let sigterm_fut = async move {
+            #[cfg(unix)]
+            {
+                sigterm.recv().await;
+            }
+            #[cfg(not(unix))]
+            {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(sigterm_fut);
 
         guard.0.draw(|f| crate::tui::ui::render(f, &app))?;
 
@@ -227,7 +237,7 @@ pub async fn run(options: RunnerOptions, backend: Backend, config_path: PathBuf)
                     }
                 }
                 _ = tokio::signal::ctrl_c() => app.should_quit = true,
-                () = wait_sigterm(&mut sigterm) => app.should_quit = true,
+                () = &mut sigterm_fut => app.should_quit = true,
             }
 
             if app.should_quit() {
@@ -457,14 +467,4 @@ fn dispatch_checked(
         }
     }
     false
-}
-
-#[cfg(unix)]
-async fn wait_sigterm(sig: &mut tokio::signal::unix::Signal) {
-    sig.recv().await;
-}
-
-#[cfg(not(unix))]
-async fn wait_sigterm(_: &mut ()) {
-    std::future::pending::<()>().await;
 }

@@ -217,7 +217,7 @@ fn app_navigation_pause_confirm_throughput_log_cap_and_selection_invalidation() 
     // Selection changed stops actions and only allows quit
     let cmds = app.mark_selection_changed("Switched to wireguard".into(), t0);
     assert_eq!(cmds, vec![BackendCommand::AttachLogs { session_id: None }]);
-    assert!(app.handle_key(press(KeyCode::Char('r'))).is_empty());
+    assert_eq!(app.handle_key(press(KeyCode::Char('r'))), Vec::new());
     assert!(!app.should_quit());
     app.handle_key(press(KeyCode::Char('q')));
     assert!(app.should_quit());
@@ -237,9 +237,9 @@ fn import_modal_tab_completion_validation_and_ui_rendering() {
     app.set_focus(FocusPane::Configs);
     app.handle_key(press(KeyCode::Char('a')));
     let mut modal = ImportModal::new();
-    modal.file_path = format!("{}/off", dir.display());
+    modal.file_path = dir.join("off").display().to_string();
     modal.complete_file_path();
-    assert_eq!(modal.file_path, format!("{}/office-", dir.display()));
+    assert_eq!(modal.file_path, dir.join("office-").display().to_string());
     modal.file_path.push('u');
     modal.complete_file_path();
     assert_eq!(modal.file_path, f1.display().to_string());

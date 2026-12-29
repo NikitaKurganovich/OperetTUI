@@ -151,6 +151,10 @@ fn config_parsing_atomic_updates_and_legacy_override_checks() {
         normalize_cli_executable_for_storage(Path::new("./bin/vpn"), Path::new("/work")).unwrap(),
         PathBuf::from("/work/bin/vpn")
     );
+    #[cfg(target_os = "macos")]
+    let expected_cfg = PathBuf::from("/home/a/Library/Application Support/operettui/config.toml");
+    #[cfg(not(target_os = "macos"))]
+    let expected_cfg = PathBuf::from("/custom/xdg/operettui/config.toml");
     assert_eq!(
         config_path_from_env(
             Some("/custom/xdg".as_ref()),
@@ -159,7 +163,7 @@ fn config_parsing_atomic_updates_and_legacy_override_checks() {
             None
         )
         .unwrap(),
-        PathBuf::from("/custom/xdg/operettui/config.toml")
+        expected_cfg
     );
 
     // Preserves unrelated keys and rejects corrupt/wrong schema
@@ -757,7 +761,9 @@ esac
         ],
     );
 
-    fs::write(xdg.join("operettui/config.toml"), "broken = [").unwrap();
+    let live_cfg =
+        config_path_from_env(Some(xdg.as_os_str()), Some(home.as_os_str()), None, None).unwrap();
+    fs::write(&live_cfg, "broken = [").unwrap();
     assert!(
         !operettui_cmd(&home, &xdg)
             .args(["status", "--json"])
@@ -809,7 +815,8 @@ case "${{1:-}}" in
         line="$(printf '%08192d' 0)"
         while true; do printf '%s\n' "$line"; done ;;
       graceful)
-        trap 'kill "$sp" 2>/dev/null || true; echo ok > "{marker}"; exit 0' TERM
+        sp=""
+        trap 'if [ -n "$sp" ]; then kill "$sp" 2>/dev/null || true; fi; echo ok > "{marker}"; exit 0' TERM
         printf '%s\n' "$$"
         sleep 30 &
         sp=$!
@@ -978,6 +985,6 @@ esac
         .unwrap()
         .read_to_string(&mut qerr)
         .unwrap();
-    assert!(qerr.is_empty());
+    assert_eq!(qerr, "");
     assert!(wait_for_pid_gone(qpid, Duration::from_secs(5)));
 }
