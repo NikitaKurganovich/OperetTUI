@@ -93,18 +93,18 @@ reload_hyprland() {
 
 validate_lua() { ! command -v luac >/dev/null 2>&1 || luac -p "$1" </dev/null; }
 
-has_managed_block() {
-  [[ -f "$1" ]] && grep -qE '^[[:space:]]*--[[:space:]]*operettui[[:space:]]*$' "$1" \
-    && grep -qE '^[[:space:]]*--[[:space:]]*end operettui[[:space:]]*$' "$1"
-}
-
 strip_managed_block() {
-  [[ -f "$1" ]] || { : > "$2"; return 0; }
+  [[ -f "$1" ]] || { : > "$2" || return 1; return 3; }
   awk '
-    /^[[:space:]]*--[[:space:]]*operettui[[:space:]]*$/ { in_b = 1; next }
-    in_b && /^[[:space:]]*--[[:space:]]*end operettui[[:space:]]*$/ { in_b = 0; next }
+    /^[[:space:]]*--[[:space:]]*operettui[[:space:]]*$/ { if (in_b) invalid = 1; in_b = 1; found = 1; next }
+    /^[[:space:]]*--[[:space:]]*end operettui[[:space:]]*$/ { if (!in_b) invalid = 1; in_b = 0; next }
     !in_b { lines[++n] = $0 }
-    END { while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--; for (i = 1; i <= n; i++) print lines[i] }
+    END {
+      if (invalid || in_b) exit 1
+      while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+      for (i = 1; i <= n; i++) print lines[i]
+      if (!found) exit 3
+    }
   ' "$1" > "$2"
 }
 
@@ -133,7 +133,12 @@ has_binding_conflict() {
 if (( BIND_SHORTCUT )); then
   dir="$(dirname -- "$BINDINGS_FILE")"; mkdir -p "$dir"
   tmp_base="$dir/.bindings.lua.base.$$"; tmp_out="$dir/.bindings.lua.out.$$"
-  strip_managed_block "$BINDINGS_FILE" "$tmp_base"
+  strip_status=0
+  strip_managed_block "$BINDINGS_FILE" "$tmp_base" || strip_status=$?
+  if (( strip_status != 0 && strip_status != 3 )); then
+    rm -f "$tmp_base" "$tmp_out"
+    die "malformed OperetTUI shortcut markers or failed to read $BINDINGS_FILE; fix them before binding or unbinding"
+  fi
   add_panel=1 add_quick=1
   if has_binding_conflict "$tmp_base" "ALT+O+SUPER"; then
     echo "Warning: SUPER + ALT + O is already bound in $BINDINGS_FILE; skipping panel shortcut." >&2; add_panel=0
@@ -157,14 +162,23 @@ if (( BIND_SHORTCUT )); then
   fi
   rm -f "$tmp_base" "$tmp_out"
 elif (( UNBIND_SHORTCUT )); then
-  if ! has_managed_block "$BINDINGS_FILE"; then
+  if [[ ! -f "$BINDINGS_FILE" ]]; then
     echo "No managed OperetTUI shortcut block found in $BINDINGS_FILE"
   else
     tmp_out="$(dirname -- "$BINDINGS_FILE")/.bindings.lua.out.$$"
-    strip_managed_block "$BINDINGS_FILE" "$tmp_out"
-    validate_lua "$tmp_out" || { rm -f "$tmp_out"; die "updated $BINDINGS_FILE failed Lua syntax check"; }
-    mv -f "$tmp_out" "$BINDINGS_FILE"
-    echo "Removed OperetTUI shortcut(s) from $BINDINGS_FILE"
-    reload_hyprland
+    strip_status=0
+    strip_managed_block "$BINDINGS_FILE" "$tmp_out" || strip_status=$?
+    if (( strip_status == 3 )); then
+      rm -f "$tmp_out"
+      echo "No managed OperetTUI shortcut block found in $BINDINGS_FILE"
+    elif (( strip_status != 0 )); then
+      rm -f "$tmp_out"
+      die "malformed OperetTUI shortcut markers or failed to read $BINDINGS_FILE; fix them before binding or unbinding"
+    else
+      validate_lua "$tmp_out" || { rm -f "$tmp_out"; die "updated $BINDINGS_FILE failed Lua syntax check"; }
+      mv -f "$tmp_out" "$BINDINGS_FILE"
+      echo "Removed OperetTUI shortcut(s) from $BINDINGS_FILE"
+      reload_hyprland
+    fi
   fi
 fi

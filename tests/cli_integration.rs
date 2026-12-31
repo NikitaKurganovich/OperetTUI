@@ -814,6 +814,7 @@ case "${{1:-}}" in
   log)
     case "${{3:-}}" in
       missing) echo "openvpn3/log: ** ERROR ** Session not found" >&2; exit 8 ;;
+      finite) printf 'first record\nsecond record\n' ;;
       flood)
         printf 'PID=%s\n' "$$"
         line="$(printf '%08192d' 0)"
@@ -836,6 +837,56 @@ esac
         ),
     );
     let sel = configure_fake(&home, &xdg, &script).selection_identity;
+
+    // Regular-file stdout must deliver all records and preserve startup errors.
+    let output_path = dir.path().join("follow.ndjson");
+    let output_file = fs::File::create(&output_path).unwrap();
+    let finite = operettui_cmd(&home, &xdg)
+        .args([
+            "logs",
+            "--selection",
+            &sel,
+            "--id",
+            "finite",
+            "--follow",
+            "--json",
+        ])
+        .stdout(Stdio::from(output_file))
+        .output()
+        .unwrap();
+    assert!(
+        finite.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&finite.stderr)
+    );
+    let contents = fs::read_to_string(&output_path).unwrap();
+    let records: Vec<serde_json::Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["message"], "first record");
+    assert_eq!(records[1]["message"], "second record");
+
+    let output_file = fs::File::create(&output_path).unwrap();
+    let missing_file = operettui_cmd(&home, &xdg)
+        .args([
+            "logs",
+            "--selection",
+            &sel,
+            "--id",
+            "missing",
+            "--follow",
+            "--json",
+        ])
+        .stdout(Stdio::from(output_file))
+        .output()
+        .unwrap();
+    assert!(!missing_file.status.success());
+    assert!(fs::read(&output_path).unwrap().is_empty());
+    let error: ErrorEnvelope = serde_json::from_slice(&missing_file.stderr).unwrap();
+    assert_eq!(error.code, "backend_failure");
+    assert!(error.error.contains("Session not found"));
 
     // 1. Stderr stays out of stdout NDJSON and populates stderr ErrorEnvelope
     let missing = operettui_cmd(&home, &xdg)

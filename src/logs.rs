@@ -121,7 +121,10 @@ impl StdoutSink {
     }
 
     async fn closed(&mut self) {
-        let _ = self.closed_rx.wait_for(|&closed| closed).await;
+        if self.closed_rx.wait_for(|&closed| closed).await.is_err() {
+            // No monitor (or a failed monitor) is not evidence of a closed pipe.
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -219,10 +222,7 @@ fn watch_pipe_hangup(
                 }
             }
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(_) => {
-                let _ = closed_tx.send(true);
-                return;
-            }
+            Err(_) => return,
         }
         #[cfg(not(target_os = "linux"))]
         std::thread::sleep(std::time::Duration::from_millis(25));
