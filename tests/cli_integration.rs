@@ -883,7 +883,7 @@ esac
         .output()
         .unwrap();
     assert!(!missing_file.status.success());
-    assert!(fs::read(&output_path).unwrap().is_empty());
+    assert_eq!(fs::read(&output_path).unwrap(), [] as [u8; 0]);
     let error: ErrorEnvelope = serde_json::from_slice(&missing_file.stderr).unwrap();
     assert_eq!(error.code, "backend_failure");
     assert!(error.error.contains("Session not found"));
