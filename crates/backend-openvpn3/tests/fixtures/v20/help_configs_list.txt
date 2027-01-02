@@ -1,3 +1,0 @@
-openvpn3: configs-list - List all available configuration profiles
-
-   -h | --help                 - This help screen

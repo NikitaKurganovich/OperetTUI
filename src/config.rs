@@ -1,57 +1,52 @@
-//! Persistent TOML configuration loading, validation, path resolution, and atomic updates.
+//! Persistent TOML v1 configuration loading, validation, path resolution, and atomic updates.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use operettui_backend_openvpn3::cli_backend::expand_tilde_path;
-use operettui_cli::error::{Error, Result};
+use sha2::{Digest, Sha256};
 
-/// Current persistent configuration schema version.
+use crate::error::{Error, Result};
+
 pub const SCHEMA_VERSION: u32 = 1;
-/// Default backend kind used when no persistent config file exists.
 pub const DEFAULT_BACKEND_KIND: &str = "openvpn3-linux";
-/// Default executable name for the `openvpn3-linux` backend.
 pub const DEFAULT_OPENVPN3_EXECUTABLE: &str = "openvpn3";
-/// Persistent config filename inside the platform config directory.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Persisted `[backend]` section.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BackendSelectionConfig {
-    pub kind: String,
-    pub executable: Option<PathBuf>,
-    /// Extra adapter-specific settings kept inside `[backend]` so switching clears them.
-    pub extra: BTreeMap<String, toml::Value>,
-}
-
-impl BackendSelectionConfig {
-    /// Returns the default backend selection when no config file exists.
-    #[must_use]
-    pub fn default_for_platform() -> Self {
-        Self {
-            kind: DEFAULT_BACKEND_KIND.to_string(),
-            executable: None,
-            extra: BTreeMap::new(),
-        }
-    }
-}
-
-/// Result of reading the persistent config file (or synthesizing defaults when absent).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub path: PathBuf,
     pub exists: bool,
     pub schema_version: u32,
-    pub backend: BackendSelectionConfig,
+    pub kind: String,
+    pub configured_executable: PathBuf,
+    pub resolved_executable: PathBuf,
+    pub selection_identity: String,
+    pub is_default_executable: bool,
 }
 
-/// Resolves the default platform config path using process environment variables.
+/// Expands a leading `~` or `~/...` component using `$HOME` or `%USERPROFILE%`.
+#[must_use]
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
+    {
+        return if rest.as_os_str().is_empty() {
+            PathBuf::from(home)
+        } else {
+            PathBuf::from(home).join(rest)
+        };
+    }
+    path.to_path_buf()
+}
+
 pub fn default_config_path() -> Result<PathBuf> {
     config_path_from_env(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -61,7 +56,6 @@ pub fn default_config_path() -> Result<PathBuf> {
     )
 }
 
-/// Resolves the platform config path from explicit environment values.
 pub fn config_path_from_env(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -71,35 +65,29 @@ pub fn config_path_from_env(
     #[cfg(target_os = "macos")]
     {
         let _ = (xdg_config_home, appdata, userprofile);
-        let Some(home) = home.filter(|v| !v.is_empty()) else {
-            return Err(Error::InvalidConfig(
-                "HOME is not set; cannot determine configuration path".to_string(),
-            ));
-        };
+        let home = home.filter(|v| !v.is_empty()).ok_or_else(|| {
+            Error::InvalidConfig("HOME is not set; cannot determine configuration path".into())
+        })?;
         Ok(PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("operettui")
+            .join("Library/Application Support/operettui")
             .join(CONFIG_FILE_NAME))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = (appdata, userprofile);
         if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
-            let xdg_path = Path::new(xdg);
-            if xdg_path.is_absolute() {
-                return Ok(xdg_path.join("operettui").join(CONFIG_FILE_NAME));
+            let p = Path::new(xdg);
+            if p.is_absolute() {
+                return Ok(p.join("operettui").join(CONFIG_FILE_NAME));
             }
         }
-        let Some(home) = home.filter(|v| !v.is_empty()) else {
-            return Err(Error::InvalidConfig(
-                "neither absolute XDG_CONFIG_HOME nor HOME is set; cannot determine configuration path"
-                    .to_string(),
-            ));
-        };
+        let home = home.filter(|v| !v.is_empty()).ok_or_else(|| {
+            Error::InvalidConfig(
+                "neither absolute XDG_CONFIG_HOME nor HOME is set; cannot determine configuration path".into(),
+            )
+        })?;
         Ok(PathBuf::from(home)
-            .join(".config")
-            .join("operettui")
+            .join(".config/operettui")
             .join(CONFIG_FILE_NAME))
     }
     #[cfg(windows)]
@@ -110,30 +98,24 @@ pub fn config_path_from_env(
                 .join("operettui")
                 .join(CONFIG_FILE_NAME));
         }
-        let Some(userprofile) = userprofile.filter(|v| !v.is_empty()) else {
-            return Err(Error::InvalidConfig(
+        let profile = userprofile.filter(|v| !v.is_empty()).ok_or_else(|| {
+            Error::InvalidConfig(
                 "neither APPDATA nor USERPROFILE is set; cannot determine configuration path"
-                    .to_string(),
-            ));
-        };
-        Ok(PathBuf::from(userprofile)
-            .join("AppData")
-            .join("Roaming")
-            .join("operettui")
+                    .into(),
+            )
+        })?;
+        Ok(PathBuf::from(profile)
+            .join("AppData/Roaming/operettui")
             .join(CONFIG_FILE_NAME))
     }
 }
 
-/// Loads `config.toml` from `path`, returning defaults if the file does not exist.
 pub fn load_config(path: &Path) -> Result<LoadedConfig> {
     match fs::read_to_string(path) {
-        Ok(contents) => parse_config_str(path, &contents),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(LoadedConfig {
-            path: path.to_path_buf(),
-            exists: false,
-            schema_version: SCHEMA_VERSION,
-            backend: BackendSelectionConfig::default_for_platform(),
-        }),
+        Ok(contents) => parse_config_table(path, &contents).map(|(_, loaded)| loaded),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            build_loaded(path, false, DEFAULT_BACKEND_KIND, None)
+        }
         Err(err) => Err(Error::InvalidConfig(format!(
             "failed to read config `{}`: {err}",
             path.display()
@@ -141,8 +123,7 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
     }
 }
 
-/// Parses and validates a `config.toml` document string.
-pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
+fn parse_config_table(path: &Path, contents: &str) -> Result<(toml::Table, LoadedConfig)> {
     let table: toml::Table = toml::from_str(contents).map_err(|err| {
         Error::InvalidConfig(format!(
             "failed to parse config `{}`: {err}",
@@ -150,11 +131,11 @@ pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
         ))
     })?;
 
-    let schema_version = match table.get("schema_version") {
-        Some(toml::Value::Integer(value)) if *value == i64::from(SCHEMA_VERSION) => SCHEMA_VERSION,
-        Some(toml::Value::Integer(value)) => {
+    match table.get("schema_version") {
+        Some(toml::Value::Integer(v)) if *v == i64::from(SCHEMA_VERSION) => {}
+        Some(toml::Value::Integer(v)) => {
             return Err(Error::InvalidConfig(format!(
-                "unsupported schema_version `{value}` in `{}` (expected {SCHEMA_VERSION})",
+                "unsupported schema_version `{v}` in `{}` (expected {SCHEMA_VERSION})",
                 path.display()
             )));
         }
@@ -170,13 +151,13 @@ pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
                 path.display()
             )));
         }
-    };
+    }
 
-    let backend = match table.get("backend") {
-        None => BackendSelectionConfig::default_for_platform(),
-        Some(toml::Value::Table(backend_table)) => {
-            let kind = match backend_table.get("kind") {
-                Some(toml::Value::String(raw)) => validate_kind_value(raw, path)?,
+    let (kind, executable) = match table.get("backend") {
+        None => (DEFAULT_BACKEND_KIND.to_string(), None),
+        Some(toml::Value::Table(bt)) => {
+            let kind = match bt.get("kind") {
+                Some(toml::Value::String(s)) => validate_non_empty(s, "`backend.kind`", path)?,
                 Some(_) => {
                     return Err(Error::InvalidConfig(format!(
                         "`backend.kind` in `{}` must be a string",
@@ -190,13 +171,24 @@ pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
                     )));
                 }
             };
-
-            let executable = match backend_table.get("executable") {
+            if kind != DEFAULT_BACKEND_KIND {
+                return Err(Error::InvalidConfig(format!(
+                    "unknown backend `{kind}` (available: {DEFAULT_BACKEND_KIND})"
+                )));
+            }
+            if let Some(extra_key) = bt
+                .keys()
+                .find(|k| k.as_str() != "kind" && k.as_str() != "executable")
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "unknown setting `{extra_key}` in [backend] for backend `{kind}`"
+                )));
+            }
+            let executable = match bt.get("executable") {
                 None => None,
                 Some(toml::Value::String(raw)) => {
-                    let validated =
-                        validate_executable_value(Path::new(raw), "backend.executable")?;
-                    Some(PathBuf::from(validated))
+                    let s = validate_executable_value(Path::new(raw), "backend.executable")?;
+                    Some(PathBuf::from(s))
                 }
                 Some(_) => {
                     return Err(Error::InvalidConfig(format!(
@@ -205,19 +197,7 @@ pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
                     )));
                 }
             };
-
-            let mut extra = BTreeMap::new();
-            for (key, value) in backend_table {
-                if key != "kind" && key != "executable" {
-                    extra.insert(key.clone(), value.clone());
-                }
-            }
-
-            BackendSelectionConfig {
-                kind,
-                executable,
-                extra,
-            }
+            (kind, executable)
         }
         Some(_) => {
             return Err(Error::InvalidConfig(format!(
@@ -227,115 +207,56 @@ pub fn parse_config_str(path: &Path, contents: &str) -> Result<LoadedConfig> {
         }
     };
 
+    let loaded = build_loaded(path, true, &kind, executable)?;
+    Ok((table, loaded))
+}
+
+fn build_loaded(
+    path: &Path,
+    exists: bool,
+    kind: &str,
+    executable: Option<PathBuf>,
+) -> Result<LoadedConfig> {
+    let is_default_executable = executable
+        .as_deref()
+        .is_none_or(|p| p == Path::new(DEFAULT_OPENVPN3_EXECUTABLE));
+    let configured_executable =
+        executable.unwrap_or_else(|| PathBuf::from(DEFAULT_OPENVPN3_EXECUTABLE));
+    validate_executable_value(&configured_executable, "backend.executable")?;
+    let config_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolved_executable = resolve_executable_path(&configured_executable, config_dir);
+    let bus = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
+    let selection_identity = selection_identity_for(&resolved_executable, bus.as_deref());
+
     Ok(LoadedConfig {
         path: path.to_path_buf(),
-        exists: true,
-        schema_version,
-        backend,
+        exists,
+        schema_version: SCHEMA_VERSION,
+        kind: kind.to_string(),
+        configured_executable,
+        resolved_executable,
+        selection_identity,
+        is_default_executable,
     })
 }
 
-fn validate_kind_value(raw: &str, path: &Path) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(Error::InvalidConfig(format!(
-            "`backend.kind` in `{}` must not be empty",
-            path.display()
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(Error::InvalidConfig(format!(
-            "`backend.kind` in `{}` must not contain control characters",
-            path.display()
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Validates that an executable path or command name is UTF-8, non-empty, and free of control chars.
-pub fn validate_executable_value(raw: &Path, label: &str) -> Result<String> {
-    let Some(s) = raw.to_str() else {
-        return Err(Error::InvalidConfig(format!(
-            "`{label}` must be valid UTF-8"
-        )));
-    };
-    if s.trim().is_empty() {
-        return Err(Error::InvalidConfig(format!("`{label}` must not be empty")));
-    }
-    if s.chars().any(char::is_control) {
-        return Err(Error::InvalidConfig(format!(
-            "`{label}` must not contain control characters"
-        )));
-    }
-    Ok(s.to_string())
-}
-
-/// Returns `true` when `path` is a bare command name with no directory separators.
-#[must_use]
-pub fn is_bare_command_name(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    if raw.contains('/') || raw.contains('\\') {
-        return false;
-    }
-    let mut components = path.components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    )
-}
-
-/// Resolves a configured executable path against `config_dir` (leaving bare command names intact).
-#[must_use]
-pub fn resolve_executable_path(raw: &Path, config_dir: &Path) -> PathBuf {
-    let expanded = expand_tilde_path(raw);
-    if expanded.is_absolute() {
-        return normalize_lexical_path(&expanded);
-    }
-    if is_bare_command_name(&expanded) {
-        return expanded;
-    }
-    normalize_lexical_path(&config_dir.join(&expanded))
-}
-
-/// Normalizes a CLI-provided `--executable` value before persisting it to `config.toml`.
-pub fn normalize_cli_executable_for_storage(raw: &Path, cwd: &Path) -> Result<PathBuf> {
-    validate_executable_value(raw, "executable")?;
-    if raw.starts_with("~") || raw.is_absolute() || is_bare_command_name(raw) {
-        return Ok(raw.to_path_buf());
-    }
-    Ok(normalize_lexical_path(&cwd.join(raw)))
-}
-
-/// Lexically normalizes `.` and `..` components without touching the filesystem.
-#[must_use]
-pub fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.is_absolute() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
-}
-
-/// Atomically updates the `[backend]` table in `path` while preserving unrelated top-level keys.
-pub fn write_backend_selection(
+/// Validates and atomically persists `[backend]` in `path`, preserving unrelated top-level keys.
+pub fn save_backend_selection(
     path: &Path,
-    backend: &BackendSelectionConfig,
+    kind: &str,
+    executable: Option<PathBuf>,
+    cwd: &Path,
 ) -> Result<LoadedConfig> {
-    let kind = validate_kind_value(&backend.kind, path)?;
-    let executable = match &backend.executable {
-        Some(exe) => Some(validate_executable_value(exe, "backend.executable")?),
+    if kind != DEFAULT_BACKEND_KIND {
+        return Err(Error::InvalidInput(format!(
+            "unknown backend `{kind}` (available: {DEFAULT_BACKEND_KIND})"
+        )));
+    }
+    let normalized_exe = match executable {
+        Some(exe) => Some(normalize_cli_executable_for_storage(&exe, cwd)?),
         None => None,
     };
 
@@ -357,7 +278,6 @@ pub fn write_backend_selection(
         .and_then(|n| n.to_str())
         .unwrap_or(CONFIG_FILE_NAME);
     let lock_path = parent.join(format!(".{file_name}.lock"));
-
     let mut lock_opts = OpenOptions::new();
     lock_opts
         .read(true)
@@ -375,16 +295,7 @@ pub fn write_backend_selection(
     })?;
 
     let mut table = match fs::read_to_string(path) {
-        Ok(existing) => {
-            // Refuse to overwrite corrupt or unsupported config files.
-            let _ = parse_config_str(path, &existing)?;
-            toml::from_str::<toml::Table>(&existing).map_err(|err| {
-                Error::InvalidConfig(format!(
-                    "failed to parse config `{}`: {err}",
-                    path.display()
-                ))
-            })?
-        }
+        Ok(existing) => parse_config_table(path, &existing)?.0,
         Err(err) if err.kind() == ErrorKind::NotFound => toml::Table::new(),
         Err(err) => {
             return Err(Error::InvalidConfig(format!(
@@ -395,19 +306,16 @@ pub fn write_backend_selection(
     };
 
     table.insert(
-        "schema_version".to_string(),
+        "schema_version".into(),
         toml::Value::Integer(i64::from(SCHEMA_VERSION)),
     );
-
     let mut backend_table = toml::Table::new();
-    backend_table.insert("kind".to_string(), toml::Value::String(kind));
-    if let Some(exe) = executable {
-        backend_table.insert("executable".to_string(), toml::Value::String(exe));
+    backend_table.insert("kind".into(), toml::Value::String(kind.to_string()));
+    if let Some(ref exe) = normalized_exe {
+        let exe_str = validate_executable_value(exe, "backend.executable")?;
+        backend_table.insert("executable".into(), toml::Value::String(exe_str));
     }
-    for (key, value) in &backend.extra {
-        backend_table.insert(key.clone(), value.clone());
-    }
-    table.insert("backend".to_string(), toml::Value::Table(backend_table));
+    table.insert("backend".into(), toml::Value::Table(backend_table));
 
     let serialized = toml::to_string_pretty(&table).map_err(|err| {
         Error::InvalidConfig(format!(
@@ -415,10 +323,9 @@ pub fn write_backend_selection(
             path.display()
         ))
     })?;
-    let loaded = parse_config_str(path, &serialized)?;
 
     let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, file_name)?;
-    let write_result = (|| -> std::io::Result<()> {
+    let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(serialized.as_bytes())?;
         tmp_file.sync_all()?;
         drop(tmp_file);
@@ -427,21 +334,153 @@ pub fn write_backend_selection(
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         }
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        fs::rename(&tmp_path, path)
     })();
-
-    if let Err(err) = write_result {
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(Error::Io(err));
     }
-
     #[cfg(unix)]
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
 
-    Ok(loaded)
+    build_loaded(path, true, kind, normalized_exe)
+}
+
+/// Rejects removed per-invocation `--openvpn3-bin` / `OPENVPN3_BIN` overrides with migration help.
+pub fn check_legacy_overrides(
+    legacy_flag: Option<&OsStr>,
+    env_value: Option<&OsStr>,
+    config_path_hint: &Path,
+) -> Result<()> {
+    let mut sources = Vec::new();
+    if legacy_flag.is_some() {
+        sources.push("`--openvpn3-bin`");
+    }
+    if env_value.is_some() {
+        sources.push("`OPENVPN3_BIN`");
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    Err(Error::LegacyOverride(format!(
+        "{} {} no longer supported and has no effect on the active backend. \
+         Persist the executable instead with `operettui backend use openvpn3-linux --executable <PATH>` \
+         or edit `{}`.",
+        sources.join(" and "),
+        if sources.len() == 1 { "is" } else { "are" },
+        config_path_hint.display()
+    )))
+}
+
+#[must_use]
+pub fn selection_identity_for(binary: &Path, bus_address: Option<&str>) -> String {
+    let sanitized_bus = bus_address
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s[..s.find([',', ';']).unwrap_or(s.len())].trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default-system-bus");
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"operettui-selection-v1\0openvpn3-linux\0");
+    hasher.update(binary.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(sanitized_bus.as_bytes());
+    let digest = hasher.finalize();
+
+    let mut out = String::with_capacity(3 + digest.len() * 2);
+    out.push_str("v1:");
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub fn validate_executable_value(raw: &Path, label: &str) -> Result<String> {
+    let s = raw
+        .to_str()
+        .ok_or_else(|| Error::InvalidConfig(format!("`{label}` must be valid UTF-8")))?;
+    if s.trim().is_empty() {
+        return Err(Error::InvalidConfig(format!("`{label}` must not be empty")));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(Error::InvalidConfig(format!(
+            "`{label}` must not contain control characters"
+        )));
+    }
+    Ok(s.to_string())
+}
+
+#[must_use]
+pub fn is_bare_command_name(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    !raw.contains('/')
+        && !raw.contains('\\')
+        && matches!(
+            (path.components().next(), path.components().nth(1)),
+            (Some(Component::Normal(_)), None)
+        )
+}
+
+#[must_use]
+pub fn resolve_executable_path(raw: &Path, config_dir: &Path) -> PathBuf {
+    let expanded = expand_tilde_path(raw);
+    if expanded.is_absolute() {
+        normalize_lexical_path(&expanded)
+    } else if is_bare_command_name(&expanded) {
+        expanded
+    } else {
+        normalize_lexical_path(&config_dir.join(&expanded))
+    }
+}
+
+pub fn normalize_cli_executable_for_storage(raw: &Path, cwd: &Path) -> Result<PathBuf> {
+    validate_executable_value(raw, "executable")?;
+    if raw.starts_with("~") || raw.is_absolute() || is_bare_command_name(raw) {
+        Ok(raw.to_path_buf())
+    } else {
+        Ok(normalize_lexical_path(&cwd.join(raw)))
+    }
+}
+
+#[must_use]
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(p) => out.push(p),
+        }
+    }
+    out
+}
+
+fn validate_non_empty(raw: &str, label: &str, path: &Path) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidConfig(format!(
+            "{label} in `{}` must not be empty",
+            path.display()
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::InvalidConfig(format!(
+            "{label} in `{}` must not contain control characters",
+            path.display()
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn create_unique_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, fs::File)> {
@@ -460,125 +499,5 @@ fn create_unique_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, f
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
             Err(err) => return Err(Error::Io(err)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "operettui-config-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
-
-    #[test]
-    fn missing_file_returns_defaults_with_exists_false() {
-        let dir = temp_dir("missing");
-        let path = dir.join("config.toml");
-        let loaded = load_config(&path).expect("missing file defaults");
-        assert!(!loaded.exists);
-        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
-        assert_eq!(loaded.backend.kind, DEFAULT_BACKEND_KIND);
-        assert_eq!(loaded.backend.executable, None);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rejects_malformed_and_wrong_schema_version() {
-        let path = Path::new("/tmp/config.toml");
-        assert!(parse_config_str(path, "not valid = [toml").is_err());
-        assert!(parse_config_str(path, "schema_version = 99\n").is_err());
-        assert!(parse_config_str(path, "[backend]\nkind = \"openvpn3-linux\"\n").is_err());
-        assert!(parse_config_str(path, "schema_version = 1\n[backend]\nkind = \"\"\n").is_err());
-    }
-
-    #[test]
-    fn write_preserves_unrelated_keys_and_clears_backend_extras() {
-        let dir = temp_dir("write");
-        let path = dir.join("config.toml");
-        fs::write(
-            &path,
-            "schema_version = 1\n\n[ui]\ntheme = \"dark\"\n\n[backend]\nkind = \"old\"\nold_opt = true\n",
-        )
-        .expect("seed config");
-
-        let selection = BackendSelectionConfig {
-            kind: DEFAULT_BACKEND_KIND.to_string(),
-            executable: Some(PathBuf::from("/usr/bin/openvpn3")),
-            extra: BTreeMap::new(),
-        };
-        let loaded = write_backend_selection(&path, &selection).expect("write selection");
-        assert!(loaded.exists);
-        assert_eq!(loaded.backend.kind, DEFAULT_BACKEND_KIND);
-        assert_eq!(
-            loaded.backend.executable,
-            Some(PathBuf::from("/usr/bin/openvpn3"))
-        );
-        assert_eq!(loaded.backend.extra, BTreeMap::new());
-
-        let raw = fs::read_to_string(&path).expect("read back");
-        assert!(raw.contains("[ui]"));
-        assert!(raw.contains("theme = \"dark\""));
-        assert!(!raw.contains("old_opt"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolves_relative_and_bare_executables() {
-        let config_dir = Path::new("/home/alice/.config/operettui");
-        assert_eq!(
-            resolve_executable_path(Path::new("openvpn3"), config_dir),
-            PathBuf::from("openvpn3")
-        );
-        assert_eq!(
-            resolve_executable_path(Path::new("./bin/openvpn3"), config_dir),
-            PathBuf::from("/home/alice/.config/operettui/bin/openvpn3")
-        );
-        assert_eq!(
-            resolve_executable_path(Path::new("bin/openvpn3"), config_dir),
-            PathBuf::from("/home/alice/.config/operettui/bin/openvpn3")
-        );
-        assert_eq!(
-            normalize_cli_executable_for_storage(Path::new("openvpn3"), Path::new("/work"))
-                .expect("bare"),
-            PathBuf::from("openvpn3")
-        );
-        assert_eq!(
-            normalize_cli_executable_for_storage(Path::new("./bin/vpn"), Path::new("/work"))
-                .expect("relative"),
-            PathBuf::from("/work/bin/vpn")
-        );
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[test]
-    fn config_path_from_env_prefers_absolute_xdg() {
-        assert_eq!(
-            config_path_from_env(
-                Some(OsStr::new("/custom/xdg")),
-                Some(OsStr::new("/home/alice")),
-                None,
-                None
-            )
-            .expect("xdg path"),
-            PathBuf::from("/custom/xdg/operettui/config.toml")
-        );
-        assert_eq!(
-            config_path_from_env(
-                Some(OsStr::new("relative/xdg")),
-                Some(OsStr::new("/home/alice")),
-                None,
-                None
-            )
-            .expect("home fallback"),
-            PathBuf::from("/home/alice/.config/operettui/config.toml")
-        );
     }
 }

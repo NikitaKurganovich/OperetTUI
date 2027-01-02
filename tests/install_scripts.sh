@@ -240,4 +240,28 @@ if grep -q 'OperetTUI VPN"' "$BINDINGS_FILE"; then
 fi
 assert_file_contains "$BINDINGS_FILE" 'o.bind("SUPER + CTRL + ALT + O", "OperetTUI VPN quick toggle"'
 
-echo "All 12 installer script test suites passed!"
+echo "Checking unbind without a managed block is a no-op..."
+printf '%s\n' '-- user bindings' 'o.bind("SUPER + X", "User binding", "command")' > "$BINDINGS_FILE"
+cp "$BINDINGS_FILE" "$TEST_TMP/expected-bindings.lua"
+out_no_block="$(PATH="$TEST_PATH" bash "$REPO_ROOT/extensions/omarchy-shell/install.sh" --skip-cargo-install --unbind-shortcut 2>&1)"
+assert_contains "$out_no_block" "No managed OperetTUI shortcut block found"
+cmp -s "$BINDINGS_FILE" "$TEST_TMP/expected-bindings.lua" || fail "unbind changed bindings without a managed block"
+
+echo "Checking malformed shortcut markers preserve bindings on bind and unbind..."
+for markers in missing-end stray-end nested; do
+  case "$markers" in
+    missing-end) printf '%s\n' '-- operettui' 'o.bind("SUPER + X", "User binding", "command")' > "$BINDINGS_FILE" ;;
+    stray-end) printf '%s\n' '-- end operettui' 'o.bind("SUPER + X", "User binding", "command")' > "$BINDINGS_FILE" ;;
+    nested) printf '%s\n' '-- operettui' '-- operettui' 'o.bind("SUPER + X", "User binding", "command")' '-- end operettui' > "$BINDINGS_FILE" ;;
+  esac
+  cp "$BINDINGS_FILE" "$TEST_TMP/expected-bindings.lua"
+  for action in --bind-shortcut --bind-shortcut --unbind-shortcut; do
+    if out_malformed="$(PATH="$TEST_PATH" bash "$REPO_ROOT/extensions/omarchy-shell/install.sh" --skip-cargo-install "$action" 2>&1)"; then
+      fail "expected $action to reject $markers markers"
+    fi
+    assert_contains "$out_malformed" "malformed OperetTUI shortcut markers"
+    cmp -s "$BINDINGS_FILE" "$TEST_TMP/expected-bindings.lua" || fail "$action changed bindings with $markers markers"
+  done
+done
+
+echo "All installer script test suites passed!"
